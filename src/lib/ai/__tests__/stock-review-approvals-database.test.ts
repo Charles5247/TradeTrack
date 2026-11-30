@@ -18,6 +18,8 @@ const warehouse = '40000000-0000-0000-0000-000000000001';
 const annex = '40000000-0000-0000-0000-000000000002';
 const foreignWarehouse = '40000000-0000-0000-0000-000000000003';
 const job = '50000000-0000-0000-0000-000000000001';
+const nextJob = '50000000-0000-0000-0000-000000000002';
+const foreignOrg = '10000000-0000-0000-0000-000000000002';
 let db: PGlite;
 
 const row = (index = 0, patch: Partial<ReviewRowInput> = {}): ReviewRowInput => ({
@@ -44,24 +46,28 @@ async function rpc(name: string, args: unknown[] = []): Promise<unknown> {
   }
 }
 
-async function makeJob(count = 1, purpose: 'stock_intake' | 'po_compare' = 'stock_intake', content = 'Rice,2,150.00') {
+async function makeJob(count = 1, purpose: 'stock_intake' | 'po_compare' = 'stock_intake', content = 'Rice,2,150.00', jobId = job,
+  organizationId = org, ownerId = owner) {
   const mapped = Array.from({ length: count }, (_, index) => ({ name: index === 0 ? 'Rice' : 'Oil' }));
   await db.query(`INSERT INTO public.ai_jobs(id,organization_id,user_id,kind,result) VALUES($1,$2,$3,'inventory',$4::jsonb)`,
-    [job, org, owner, JSON.stringify({ rows: mapped })]);
-  await rpc('attach_ai_stock_source', [job, 'csv', content, { purpose, file_name: 'private-source.csv' }]);
-  await rpc('finish_ai_job', [job, { rows: mapped }, false]);
+    [jobId, organizationId, ownerId, JSON.stringify({ rows: mapped })]);
+  await rpc('attach_ai_stock_source', [jobId, 'csv', content, { purpose, file_name: 'private-source.csv' }]);
+  await rpc('finish_ai_job', [jobId, { rows: mapped }, false]);
 }
-async function save(rows: ReviewRowInput[], revision: number | null = null) {
-  return serverReviewSchema.parse(await rpc('save_ai_stock_review', [job, revision, rows]));
+async function save(rows: ReviewRowInput[], revision: number | null = null, jobId = job) {
+  return serverReviewSchema.parse(await rpc('save_ai_stock_review', [jobId, revision, rows]));
 }
-async function preview(indices = [0], revision = 1) {
-  return selectionSchema.parse(await rpc('preview_ai_stock_selection', [job, revision, indices, true]));
+async function preview(indices = [0], revision = 1, jobId = job, deliveryReference?: string, distinctDelivery?: boolean) {
+  const args: unknown[] = [jobId, revision, indices, true];
+  if (distinctDelivery !== undefined) args.push(deliveryReference ?? null, distinctDelivery);
+  else if (deliveryReference !== undefined) args.push(deliveryReference);
+  return selectionSchema.parse(await rpc('preview_ai_stock_selection', args));
 }
-async function approve(selection: StockSelection) {
-  return approvalSchema.parse(await rpc('approve_ai_stock_selection', [job, selection.selection_id, selection.revision, selection.review_digest]));
+async function approve(selection: StockSelection, jobId = job) {
+  return approvalSchema.parse(await rpc('approve_ai_stock_selection', [jobId, selection.selection_id, selection.revision, selection.review_digest]));
 }
-async function execute(approval: StockApproval, index = 0) {
-  return executionSchema.parse(await rpc('execute_ai_stock_selection_row', [job, approval.approval_id, index]));
+async function execute(approval: StockApproval, index = 0, jobId = job) {
+  return executionSchema.parse(await rpc('execute_ai_stock_selection_row', [jobId, approval.approval_id, index]));
 }
 async function snapshot() { return reviewSnapshotSchema.parse(await rpc('get_ai_stock_review', [job])); }
 async function count(table: 'ai_stock_receipts' | 'product_cost_history' | 'inventory_movements') {
@@ -78,10 +84,24 @@ async function expire(selection: StockSelection) {
 beforeAll(async () => {
   db = new PGlite({ extensions: { uuid_ossp } });
   await db.exec(readFileSync('src/lib/ai/__tests__/fixtures/stock-review-bootstrap.sql', 'utf8'));
+  // Reuse the deployed ledger trigger on the deliberately minimal AI schema.
+  // Its timestamp columns and movement policy mirror the accounting and RLS migrations.
+  const accounting = readFileSync('supabase/migrations/014_accounting_controls.sql', 'utf8');
+  const ledger = accounting.match(/CREATE FUNCTION track_private\.record_stock_change\(\)[\s\S]*?CREATE TRIGGER stock_ledger[^\n]+/);
+  if (!ledger) throw new Error('The accounting ledger trigger changed. Review the stock receipt fixture.');
+  await db.exec(`ALTER TABLE public.inventory ADD COLUMN original_device_timestamp timestamptz;
+    ALTER TABLE public.inventory_movements ADD COLUMN original_device_timestamp timestamptz;
+    ALTER TABLE public.inventory_movements ENABLE ROW LEVEL SECURITY;
+    GRANT INSERT ON public.inventory_movements TO authenticated;
+    CREATE POLICY fixture_client_movement ON public.inventory_movements FOR INSERT TO authenticated
+      WITH CHECK (organization_id=public.get_user_org_id());
+    ${ledger[0]}`);
   // The real domain helpers are required: do not substitute a fake receipt.
   for (const migration of ['20261108090000_purchase_cost_history.sql', '20261108160000_ai_owner_access.sql',
     '20261115120000_ai_stock_intake_receipts.sql', '20261115130000_ai_new_product_intake.sql',
-    '20261116080912_ai_stock_review_approvals.sql', '20261124120001_default_ai_stock_review_expiry.sql']) {
+    '20261116080912_ai_stock_review_approvals.sql', '20261124120001_default_ai_stock_review_expiry.sql',
+    '20261127122000_ai_stock_delivery_identity.sql', '20261127173658_canonical_ai_stock_movements.sql',
+    '20261129120000_ai_stock_review_duplicate_resolution.sql', '20261130094129_ai_stock_review_deferred_duplicate.sql']) {
     if (migration === '20261116080912_ai_stock_review_approvals.sql') {
       await db.exec('GRANT ALL ON public.ai_jobs,public.ai_stock_receipts TO authenticated,anon;');
     }
@@ -89,7 +109,7 @@ beforeAll(async () => {
   }
 }, 120000);
 beforeEach(async () => { await db.exec(`BEGIN; SELECT set_config('test.uid','${owner}',false);`); });
-afterEach(async () => { await db.exec('RESET ROLE; ROLLBACK;'); });
+afterEach(async () => { await db.exec('ROLLBACK; RESET ROLE;'); });
 afterAll(async () => { await db?.close(); });
 
 it('keeps the immutable original private, hashes exact submitted bytes and redacts source audit copies', async () => {
@@ -154,6 +174,166 @@ it('executes the reviewed receipt once with matching stock, average, history, au
   const restored = await snapshot(); expect(restored.operations[0].result).toEqual(first);
   expect((await db.query(`SELECT id FROM public.audit_logs WHERE action='AI_APPROVAL'`)).rows).toHaveLength(1);
   expect((await db.query(`SELECT id FROM public.audit_logs WHERE action='AI_EXECUTED'`)).rows).toHaveLength(1);
+});
+
+it('uses a single canonical AI receipt movement with the deployed accounting trigger installed', async () => {
+  await makeJob(2);
+  await save([row(), newRow(1)]);
+  const selection = await preview([0, 1]);
+  const approval = await approve(selection);
+  for (const index of [0, 1]) {
+    const applied = await execute(approval, index);
+    expect(applied.status).toBe('completed');
+    expect(await execute(approval, index)).toEqual(applied);
+  }
+  expect(await count('ai_stock_receipts')).toBe(2);
+  expect(await count('product_cost_history')).toBe(2);
+  const movements = await db.query<{ movement_type: string; reference_type: string; quantity: number; recorded_cost: boolean }>(`SELECT
+    m.movement_type,m.reference_type,m.quantity,(h.source_id IS NOT NULL) AS recorded_cost
+    FROM public.inventory_movements m LEFT JOIN public.product_cost_history h ON h.source_id=m.reference_id`);
+  expect(movements.rows).toEqual(Array.from({ length: 2 }, () => ({
+    movement_type: 'in', reference_type: 'ai_stock_receipt', quantity: 2, recorded_cost: true,
+  })));
+  expect((await db.query('SELECT 1 FROM track_private.ai_stock_movement_context')).rows).toHaveLength(0);
+});
+
+it('preserves the manual receipt and sale ledger while reserving the canonical AI movement for the server', async () => {
+  const receipt = '80000000-0000-0000-0000-000000000001';
+  await rpc('receive_stock_at_cost', [receipt, product, warehouse, 2, 150, 'Manually received']);
+  await db.query(`UPDATE public.inventory SET quantity=quantity-1,original_device_timestamp=$2 WHERE product_id=$1`,
+    [product, '2026-11-01T10:00:00Z']);
+  const movements = await db.query<{ reference_type: string; quantity: number; sale_timestamp: string | null }>(`SELECT
+    reference_type,quantity,original_device_timestamp AT TIME ZONE 'UTC' AS sale_timestamp
+    FROM public.inventory_movements ORDER BY quantity,reference_type`);
+  expect(movements.rows.map(({ reference_type, quantity }) => [reference_type, quantity])).toEqual([
+    ['inventory_ledger', -1], ['inventory_ledger', 2], ['stock_receipt', 2],
+  ]);
+  expect(movements.rows[0].sale_timestamp).toBeTruthy();
+  expect((await db.query<{ allowed: boolean }>(`SELECT has_table_privilege('authenticated',
+    'track_private.ai_stock_movement_context','INSERT') AS allowed`)).rows[0].allowed).toBe(false);
+  await db.exec('SAVEPOINT movement_policy; SET LOCAL ROLE authenticated;');
+  try {
+    await expect(db.query(`INSERT INTO public.inventory_movements(organization_id,product_id,warehouse_id,
+      movement_type,quantity,reference_id,reference_type) VALUES($1,$2,$3,'in',2,$4,'ai_stock_receipt')`,
+      [org, product, warehouse, receipt])).rejects.toThrow('row-level security');
+  } finally {
+    await db.exec('ROLLBACK TO SAVEPOINT movement_policy; RELEASE SAVEPOINT movement_policy; RESET ROLE;');
+  }
+});
+
+it('blocks an identical-source job while an earlier receipt is pending or recorded, and accepts a distinct confirmed reference', async () => {
+  await makeJob();
+  await makeJob(1, 'stock_intake', 'Rice,2,150.00', nextJob);
+  await save([row()]);
+  await save([row()], null, nextJob);
+  const competing = await preview([0], 1, nextJob, 'Delivery 002');
+  const original = await approve(await preview());
+  await expect(preview([0], 1, nextJob)).rejects.toThrow('DELIVERY_REFERENCE_REQUIRED');
+  await expect(preview([0], 1, nextJob, 'Delivery 002')).rejects.toThrow('DELIVERY_DISTINCT_CONFIRMATION_REQUIRED');
+  await expect(approve(competing, nextJob)).rejects.toThrow('DELIVERY_DISTINCT_CONFIRMATION_REQUIRED');
+  const first = await execute(original);
+  expect(first.status).toBe('completed');
+  await expect(preview([0], 1, nextJob)).rejects.toThrow('DELIVERY_REFERENCE_REQUIRED');
+  await expect(preview([0], 1, nextJob, 'Delivery 002', false)).rejects.toThrow('DELIVERY_DISTINCT_CONFIRMATION_REQUIRED');
+  await expect(preview([0], 1, nextJob, undefined, true)).rejects.toThrow('DELIVERY_REFERENCE_INVALID');
+  const distinct = await preview([0], 1, nextJob, '  Delivery   002  ', true);
+  expect(distinct).toMatchObject({ delivery_reference: 'Delivery 002', distinct_delivery: true });
+  expect(distinct.groups[0]).toMatchObject({ stock_before: 12, stock_after: 14 });
+  expect(await count('ai_stock_receipts')).toBe(1);
+  expect(await execute(original)).toEqual(first);
+  expect((await execute(await approve(distinct, nextJob), 0, nextJob)).status).toBe('completed');
+  const repeatedReferenceJob = '50000000-0000-0000-0000-000000000003';
+  await makeJob(1, 'stock_intake', 'Rice,2,150.00', repeatedReferenceJob);
+  await save([row()], null, repeatedReferenceJob);
+  await expect(preview([0], 1, repeatedReferenceJob, 'DELIVERY 002', true)).rejects.toThrow('DELIVERY_ALREADY_RECEIVED');
+  expect(await count('ai_stock_receipts')).toBe(2);
+  expect(await count('inventory_movements')).toBe(2);
+});
+
+it('reserves one normalized delivery reference per business across source formats, without reserving across tenants', async () => {
+  await makeJob();
+  await save([row()]);
+  await makeJob(1, 'stock_intake', 'Rice,2,150.0', nextJob);
+  await save([row()], null, nextJob);
+  const first = await preview([0], 1, job, 'Invoice 52');
+  const competing = await preview([0], 1, nextJob, 'invoice   52');
+  const approval = await approve(first);
+  await expect(approve(competing, nextJob)).rejects.toThrow('DELIVERY_ALREADY_RECEIVED');
+  expect((await execute(approval)).status).toBe('completed');
+  await expect(preview([0], 1, nextJob, 'INVOICE 52')).rejects.toThrow('DELIVERY_ALREADY_RECEIVED');
+
+  await db.query(`SELECT set_config('test.uid',$1,false)`, [foreignOwner]);
+  await expect(rpc('get_ai_stock_review', [job])).rejects.toThrow('NOT_FOUND');
+  const foreignJob = '50000000-0000-0000-0000-000000000003';
+  await makeJob(1, 'stock_intake', 'Rice,2,150.00', foreignJob, foreignOrg, foreignOwner);
+  await save([row(0, { product_id: foreignProduct, warehouse_id: foreignWarehouse })], null, foreignJob);
+  const foreign = await preview([0], 1, foreignJob, 'Invoice 52');
+  expect((await execute(await approve(foreign, foreignJob), 0, foreignJob)).status).toBe('completed');
+});
+
+it('requires explicit combined quantities, preserves the source row, and freezes it after the linked receipt', async () => {
+  const content = 'Rice,3,150.00\nRice,2,150.00\nOil,2,150.00';
+  await makeJob(3, 'stock_intake', content);
+  const donor = row(1, { product_id: null, name: 'Rice', sku: 'RICE', stock_unit: 'bag', resolution: {
+    kind: 'combined_duplicate', target_row_index: 0, original_mode: 'existing', original_product_id: product,
+  } });
+  await expect(save([row(), donor, row(2)])).rejects.toThrow('STOCK_REVIEW_INVALID');
+  const drafts = [row(0, { quantity: '5' }), donor, row(2)];
+  expect((await save(drafts)).rows).toEqual(drafts);
+  const restored = await snapshot();
+  expect(restored.source.text).toBe(content);
+  expect(restored.review?.rows[1]).toEqual(donor);
+  await expect(preview([1])).rejects.toThrow(/STOCK_REVIEW_INVALID|REVIEW_NOT_READY/);
+
+  const selected = await preview([0, 2]);
+  expect(selected.groups.map(group => [group.row_index, group.quantity])).toEqual([[0, 5], [2, 2]]);
+  const approved = await approve(selected);
+  expect((await execute(approved)).status).toBe('completed');
+  await expect(save([drafts[0], row(1, { product_id: product }), drafts[2]], 1)).rejects.toThrow('COMPLETED_ROW_IMMUTABLE');
+  expect((await execute(approved, 2)).status).toBe('completed');
+  expect((await snapshot()).receipts.map(receipt => [receipt.row_index, receipt.quantity])).toEqual([[0, 5], [2, 2]]);
+});
+
+it('preserves a deferred different-cost source row and receives only the selected line at its own cost', async () => {
+  const content = 'Rice,2,120.00\nRice,3,150.00';
+  await makeJob(2, 'stock_intake', content);
+  const retained = row(0, { unit_cost: '120.00' });
+  const other = row(1, { product_id: product, name: 'Rice', sku: 'RICE', stock_unit: 'bag', quantity: '3' });
+  await save([retained, other]);
+  await expect(preview([0], 1)).rejects.toThrow('DUPLICATE_PRODUCT_ROWS');
+
+  const deferred = { ...other, product_id: null, resolution: {
+    kind: 'deferred_duplicate', target_row_index: 0, original_mode: 'existing', original_product_id: product,
+  } } satisfies ReviewRowInput;
+  expect((await save([retained, deferred], 1)).rows).toEqual([retained, deferred]);
+  const restored = await snapshot();
+  expect(restored.source.text).toBe(content);
+  expect(restored.review?.rows[1]).toEqual(deferred);
+  expect(await count('ai_stock_receipts')).toBe(0);
+  await expect(preview([1], 2)).rejects.toThrow('REVIEW_NOT_READY');
+  await expect(preview([0, 1], 2)).rejects.toThrow('REVIEW_NOT_READY');
+
+  const selected = await preview([0], 2);
+  expect(selected.groups).toHaveLength(1);
+  expect(selected.groups[0]).toMatchObject({
+    row_index: 0, quantity: 2, unit_cost_minor: '12000', stock_before: 10, stock_after: 12,
+  });
+  expect((await execute(await approve(selected))).status).toBe('completed');
+  expect((await snapshot()).receipts.map(receipt => [receipt.row_index, receipt.quantity])).toEqual([[0, 2]]);
+  expect(await count('product_cost_history')).toBe(1);
+  await expect(save([retained, other], 2)).rejects.toThrow('COMPLETED_ROW_IMMUTABLE');
+});
+
+it('saves unresolved deferred values but requires a non-receivable donor for the matching stock location and product', async () => {
+  await makeJob(2);
+  const deferred = row(1, { product_id: null, name: 'Rice', sku: 'RICE', stock_unit: 'bag', quantity: null, unit_cost: null,
+    resolution: { kind: 'deferred_duplicate', target_row_index: 0, original_mode: 'existing', original_product_id: product } });
+  await expect(save([row(), { ...deferred, product_id: product }])).rejects.toThrow('STOCK_REVIEW_INVALID');
+  await expect(save([row(), { ...deferred, warehouse_id: annex }])).rejects.toThrow('STOCK_REVIEW_INVALID');
+  await expect(save([row(0, { product_id: product2 }), deferred])).rejects.toThrow('STOCK_REVIEW_INVALID');
+  expect((await save([row(), deferred])).rows[1]).toEqual(deferred);
+  await expect(preview([1])).rejects.toThrow('REVIEW_NOT_READY');
+  expect(await count('ai_stock_receipts')).toBe(0);
 });
 
 it('rejects forged digest/revision, stale-tab writes and selection without physical receipt confirmation', async () => {

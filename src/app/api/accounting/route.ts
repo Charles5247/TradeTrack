@@ -20,7 +20,8 @@ export async function GET(request: Request) {
     const visible = [...sales, ...history].filter(s => (!params.get('from') || s.created_at >= params.get('from')!) && (!params.get('to') || s.created_at < `${params.get('to')}T23:59:59.999Z`));
     return Response.json({ daily: dailySales(visible.map(s => corrected.has(s.id) ? { ...s, amount_paid: s.total, payment_status: 'paid' } : s), reversed), mismatches: vendorMismatches(vendors, sales, corrected),
       exceptions: [...reversals, ...visible.filter(s => Number(s.discount) > 0), ...movements.filter(m => m.movement_type === 'adjustment')],
-      movements: movements.filter(m => m.reference_type === 'inventory_ledger'), closes, sales: visible }, { headers: { 'Cache-Control': 'no-store' } });
+      movements: movements.filter(m => m.reference_type === 'inventory_ledger' || m.reference_type === 'ai_stock_receipt'),
+      closes, sales: visible }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) { return Response.json({ error: error instanceof Error ? error.message : 'Accounting unavailable' }, { status: 403 }); }
 }
 export async function POST(request: Request) {
