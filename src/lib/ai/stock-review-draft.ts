@@ -7,9 +7,9 @@ import type { ImportRow } from '@/lib/imports/preview';
 import type { StockReceipt } from '@/lib/inventory/receive-stock';
 import { STOCK_UNITS } from '@/lib/industries';
 import { approvalSchema, executionSchema, reviewActionSchema, reviewSnapshotSchema, reviewedOperationSchema,
-  selectionSchema, serverReviewSchema, sourceSchema, reviewRowSchema, stockReviewIdSchema, StockReviewRequestError,
-  type ReviewRowInput, type StockSelection, type StockReviewSnapshot, type StockSource,
-  type ReviewedStockOperation, type StockExecution } from './stock-review-contract';
+  selectionSchema, serverReviewSchema, sourceSchema, reviewRowSchema, stockReviewIdSchema, StockReviewRequestError, duplicateResolutionSchema,
+  type ReviewRowInput, type StockApproval, type StockSelection, type StockReviewSnapshot, type StockSource,
+  type ReviewedStockOperation, type StockExecution, type DuplicateResolution } from './stock-review-contract';
 
 export interface StockReviewAttempt extends StockReceipt {
   // receipt_id is a local display reference; the server uses (job, row_index).
@@ -29,6 +29,7 @@ export interface StockReviewRow {
   quantity: string;
   unitCost: string;
   zeroConfirmed: boolean;
+  resolution?: DuplicateResolution;
   state: 'draft' | 'confirmation_pending' | 'queued' | 'saved';
   attempt?: StockReviewAttempt;
   error?: string;
@@ -81,6 +82,7 @@ const rowSchema = z.object({
   quantity: z.string(),
   unitCost: z.string(),
   zeroConfirmed: z.boolean(),
+  resolution: duplicateResolutionSchema.optional(),
   state: z.enum(['draft', 'confirmation_pending', 'queued', 'saved']),
   attempt: attemptSchema.optional(),
   error: z.string().optional(),
@@ -102,6 +104,9 @@ const draftSchema = z.object({
   firstLocation: z.object({ id: stockReviewIdSchema, name: z.string().trim().min(1).max(255) }).strict().optional(),
 }).strict();
 const storedSchema = z.object({ id: identifier, draft: draftSchema }).strict();
+// A just-read server snapshot can hydrate catalog-matched rows once they are
+// ready. Key it to the exact scoped draft so stale copies still fail CAS.
+const initializationSnapshots = new WeakMap<StockReviewDraft, StockReviewSnapshot>();
 const scopeError = () => new Error('Your account changed. Reopen the stock review before continuing.');
 const invalidDraft = () => new Error('This saved stock review could not be read safely. Keep it and check its receipts before starting again.');
 const staleDraft = () => new Error('This stock review changed in another tab. Reload it before continuing.');
@@ -239,10 +244,12 @@ async function accessReview<T>(scopeInput: StockReviewScope, action: (
   } finally { session.dispose(); }
 }
 
-function assertCurrent(current: StockReviewDraft | null, supplied: StockReviewDraft, scope: StockReviewScope) {
+function assertCurrent(current: StockReviewDraft | null, supplied: StockReviewDraft, scope: StockReviewScope, allowEquivalent = false) {
   const checked = validateDraft(supplied, scope);
-  if (!current || current.revision !== checked.revision || current.job !== checked.job
-    || !equal(current.sourceRows, checked.sourceRows)) throw staleDraft();
+  if (!current || current.job !== checked.job || !equal(current.sourceRows, checked.sourceRows)) throw staleDraft();
+  if (current.revision !== checked.revision && (!allowEquivalent || !equal(
+    { ...current, revision: checked.revision, syncError: undefined }, { ...checked, syncError: undefined },
+  ))) throw staleDraft();
 }
 
 export function toServerRow(row: StockReviewRow, index: number): ReviewRowInput {
@@ -250,13 +257,13 @@ export function toServerRow(row: StockReviewRow, index: number): ReviewRowInput 
     warehouse_id: row.warehouseId || null, quantity: row.quantity.trim() || null,
     unit_cost: row.unitCost.trim() || null, zero_confirmed: row.zeroConfirmed,
     name: row.newName, sku: row.newSku, stock_unit: row.stockUnit,
-    selling_price: row.sellingPrice.trim() || null };
+    selling_price: row.sellingPrice.trim() || null, ...(row.resolution ? { resolution: row.resolution } : {}) };
 }
 
 export function applyServerRow(row: StockReviewRow, input: ReviewRowInput): StockReviewRow {
   return { ...row, mode: input.mode, productId: input.product_id || '', warehouseId: input.warehouse_id || '',
     quantity: input.quantity ?? '', unitCost: input.unit_cost ?? '', zeroConfirmed: input.zero_confirmed,
-    newName: input.name, newSku: input.sku, stockUnit: input.stock_unit, sellingPrice: input.selling_price ?? '' };
+    newName: input.name, newSku: input.sku, stockUnit: input.stock_unit, sellingPrice: input.selling_price ?? '', resolution: input.resolution };
 }
 
 export function attemptFromOperation(scope: StockReviewScope, job: string, operation: ReviewedStockOperation): StockReviewAttempt {
@@ -295,11 +302,14 @@ export async function readStockReviewProposal(scope: StockReviewScope, job: stri
   return snapshot;
 }
 
-async function patch(scope: StockReviewScope, supplied: StockReviewDraft, mutate: (current: StockReviewDraft) => StockReviewDraft) {
+async function patch(scope: StockReviewScope, supplied: StockReviewDraft, mutate: (current: StockReviewDraft) => StockReviewDraft,
+  options?: { allowEquivalent?: boolean; skipUnchanged?: boolean }) {
   return accessReview(scope, async (current, write) => {
-    assertCurrent(current, supplied, scope);
+    assertCurrent(current, supplied, scope, options?.allowEquivalent);
     if (!current) throw staleDraft();
-    const next = validateDraft({ ...mutate(current), revision: current.revision + 1 }, scope);
+    const updated = mutate(current);
+    if (options?.skipUnchanged && equal(current, updated)) return current;
+    const next = validateDraft({ ...updated, revision: current.revision + 1 }, scope);
     await write(next);
     return next;
   });
@@ -331,7 +341,7 @@ export function saveStockReview(scopeInput: StockReviewScope, currentDraft: Stoc
     });
     const changed = !equal(current.rows?.map(toServerRow), rows.map(toServerRow));
     return { ...next, dirty: current.dirty || changed, selection: changed ? undefined : current.selection, syncError: undefined };
-  });
+  }, { allowEquivalent: true, skipUnchanged: true });
 }
 
 /** Record the location identity before saving it so reloads and retries use the same ID. */
@@ -389,7 +399,9 @@ function reconcileSnapshot(current: StockReviewDraft, snapshot: StockReviewSnaps
     || snapshot.review.rows.some((row, index) => row.row_index !== index))) throw invalidDraft();
   const localInputs = current.rows?.map(toServerRow);
   const matchesRemote = !!snapshot.review && equal(localInputs, snapshot.review.rows);
-  const conflict = !discard && !!current.dirty && !matchesRemote
+  const remoteMatchesBase = !current.conflict && !!current.serverRevision && !!snapshot.review
+    && equal(current.serverRows, snapshot.review.rows);
+  const conflict = !discard && !!current.dirty && !matchesRemote && !remoteMatchesBase
     && (current.serverRevision ?? null) !== (snapshot.review?.revision ?? null);
   const useRemote = !!snapshot.review && !conflict && (discard || !current.dirty || matchesRemote);
   let rows = current.rows;
@@ -437,7 +449,7 @@ function reconcileSnapshot(current: StockReviewDraft, snapshot: StockReviewSnaps
     operation.selection_id === pending.selection_id && operation.row_index === group.row_index));
   return { ...current, rows, source: snapshot.source,
     serverRevision: conflict ? current.serverRevision : snapshot.review?.revision ?? null,
-    serverRows: snapshot.review?.rows, conflict, syncError: undefined,
+    serverRows: conflict ? current.serverRows : snapshot.review?.rows, conflict, syncError: undefined,
     dirty: useRemote ? false : current.dirty, pendingApproval: resolvedApproval ? undefined : pending,
     selection: undefined };
 }
@@ -451,7 +463,10 @@ export async function loadStockReview(scope: StockReviewScope, options?: { disca
       : await request(scope, '/api/ai/stock-receipts', reviewSnapshotSchema.nullable());
     if (!snapshot) return local;
     const current = local || await createStockReview(scope, snapshot.job, snapshot.rows);
-    return await patch(scope, current, draft => reconcileSnapshot(draft, snapshot, !!options?.discardLocalEdits));
+    const restored = await patch(scope, current, draft => reconcileSnapshot(draft, snapshot, !!options?.discardLocalEdits),
+      { allowEquivalent: true, skipUnchanged: true });
+    if (!restored.rows) initializationSnapshots.set(restored, snapshot);
+    return restored;
   } catch (error) {
     // Scope changes always fail closed; they must not be disguised as offline recovery.
     scopedSession(scope).dispose();
@@ -490,22 +505,28 @@ export async function saveServerStockReview(scope: StockReviewScope, supplied: S
     dirty: false, conflict: false, syncError: undefined, selection: undefined }));
 }
 
-/** Matching remains UI-assisted; a second scoped read restores any existing operations. */
+/** Match catalog rows and restore history from the same scoped server snapshot. */
 export async function initializeStockReviewRows(scope: StockReviewScope, supplied: StockReviewDraft, rows: StockReviewRow[]) {
+  const snapshot = initializationSnapshots.get(supplied);
   const saved = await patch(scope, supplied, current => {
     if (current.rows) return current;
-    return { ...current, rows: rows.map((row, index) => current.serverRows?.[index]
+    const initialized = { ...current, rows: rows.map((row, index) => current.serverRows?.[index]
       ? applyServerRow(row, current.serverRows[index]) : row), dirty: !current.serverRows };
+    return snapshot ? reconcileSnapshot(initialized, snapshot, false) : initialized;
   });
+  if (snapshot) return saved;
   return await loadStockReview(scope) || saved;
 }
 
-export async function previewStockSelection(scope: StockReviewScope, supplied: StockReviewDraft, indices: number[]): Promise<StockReviewDraft> {
+export async function previewStockSelection(scope: StockReviewScope, supplied: StockReviewDraft, indices: number[], deliveryReference?: string, distinctDelivery = false): Promise<StockReviewDraft> {
   const saved = await saveServerStockReview(scope, supplied);
   const selection = await request(scope, '/api/ai/stock-receipts', selectionSchema, {
     action: 'preview_selection', job: saved.job, revision: saved.serverRevision, row_indices: indices, physical_received: true,
+    ...(deliveryReference?.trim() ? { delivery_reference: deliveryReference.trim() } : {}),
+    ...(distinctDelivery ? { distinct_delivery: true } : {}),
   });
-  if (selection.revision !== saved.serverRevision || !equal([...indices].sort((a,b) => a-b), selection.groups.map(group => group.row_index).sort((a,b) => a-b))) throw invalidDraft();
+  if (selection.revision !== saved.serverRevision || (distinctDelivery && selection.distinct_delivery !== true)
+    || !equal([...indices].sort((a,b) => a-b), selection.groups.map(group => group.row_index).sort((a,b) => a-b))) throw invalidDraft();
   return patch(scope, saved, current => ({ ...current, selection, syncError: undefined }));
 }
 
@@ -516,10 +537,21 @@ export async function approveStockSelection(scope: StockReviewScope, supplied: S
     throw new Error('Review the current exact stock changes before approving.');
   if (!navigator.onLine) throw new Error('Reconnect before approving stock. No new stock has been submitted.');
   const pending = await patch(scope, supplied, current => ({ ...current, pendingApproval: selection }));
-  const approval = await request(scope, '/api/ai/stock-receipts', approvalSchema, {
-    action: 'approve_selection', job: supplied.job, selection_id: selection.selection_id,
-    revision: selection.revision, review_digest: selection.review_digest, confirm: true,
-  });
+  let approval: StockApproval;
+  try {
+    approval = await request(scope, '/api/ai/stock-receipts', approvalSchema, {
+      action: 'approve_selection', job: supplied.job, selection_id: selection.selection_id,
+      revision: selection.revision, review_digest: selection.review_digest, confirm: true,
+    });
+  } catch (error) {
+    // These typed server outcomes are sent only before the selection acquires
+    // an approval. Transport failures still need original-operation recovery.
+    if (error instanceof StockReviewRequestError && ['DELIVERY_REFERENCE_REQUIRED', 'DELIVERY_DISTINCT_CONFIRMATION_REQUIRED',
+      'DELIVERY_ALREADY_RECEIVED', 'DELIVERY_REFERENCE_CHANGED'].includes(error.code)) {
+      await patch(scope, pending, current => ({ ...current, pendingApproval: undefined, selection: undefined }));
+    }
+    throw error;
+  }
   if (approval.selection_id !== selection.selection_id || approval.revision !== selection.revision
     || approval.review_digest !== selection.review_digest || !equal([...approval.row_indices].sort((a,b)=>a-b), selection.groups.map(group => group.row_index).sort((a,b)=>a-b))) throw invalidDraft();
   return patch(scope, pending, current => ({ ...current, pendingApproval: undefined, selection: undefined,

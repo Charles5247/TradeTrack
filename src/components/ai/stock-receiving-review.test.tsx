@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ImportRow } from '@/lib/imports/preview';
 import type { StockReviewDraft, StockReviewRow, StockReviewScope, StockReviewAttempt } from '@/lib/ai/stock-review-draft';
 import type { StockExecution, StockSelection, ReviewedStockOperation } from '@/lib/ai/stock-review-contract';
+import { StockReviewRequestError } from '@/lib/ai/stock-review-contract';
 
 type TestUser = { id: string; role: string; organization_id: string; status: string };
 const mock = vi.hoisted(() => ({
@@ -15,7 +16,8 @@ const mock = vi.hoisted(() => ({
   catalogFailed: false, user: { id: 'owner', role: 'business_owner', organization_id: 'org', status: 'active' } as TestUser,
   saved: null as StockReviewDraft | null,
 }));
-vi.mock('@/lib/ai/stock-review-draft', () => ({
+vi.mock('@/lib/ai/stock-review-draft', async importOriginal => ({
+  toServerRow: (await importOriginal<typeof import('@/lib/ai/stock-review-draft')>()).toServerRow,
   loadStockReview: mock.load, initializeStockReviewRows: mock.initialize, saveStockReview: mock.save, saveServerStockReview: mock.serverSave,
   previewStockSelection: mock.preview, approveStockSelection: mock.approve, submitStockReviewReceipt: mock.execute, recordStockExecution: mock.record,
   stageFirstStockLocation: mock.stageLocation, resolveFirstStockLocation: mock.resolveLocation,
@@ -206,7 +208,7 @@ it('requires physical delivery confirmation and renders authoritative effects be
   const { host } = await mount(); await act(() => includes(host)[0].click());
   expect(button(host, 'Review exact stock changes').disabled).toBe(true); expect(mock.preview).not.toHaveBeenCalled();
   await act(() => checkbox(host, 'I checked').click()); await act(async () => { button(host, 'Review exact stock changes').click(); });
-  expect(mock.preview).toHaveBeenCalledWith({ ownerId: 'owner', organizationId: 'org' }, expect.anything(), [0]);
+  expect(mock.preview).toHaveBeenCalledWith({ ownerId: 'owner', organizationId: 'org' }, expect.anything(), [0], '', false);
   expect(host.textContent).toContain('Stock at this warehouse'); expect(host.textContent).toContain('7 → 11');
   expect(host.textContent).toContain('₦100.00 → ₦118.18');
   expect(host.textContent).toContain('Server Main'); expect(mock.approve).not.toHaveBeenCalled(); expect(mock.execute).not.toHaveBeenCalled();
@@ -324,6 +326,129 @@ it('uses separate review, approval and receipt screens with a four-step indicato
   expect(host.querySelector('[aria-current="step"]')?.textContent).toContain('Result');
   expect(host.textContent).toContain('Stock receipt completed');
 });
+
+it('opens a 128-row intake on exceptions and preserves exact selection across bounded pages', async () => {
+  mock.saved!.rows = Array.from({ length: 128 }, (_, index): StockReviewRow => ({ ...baseRow(index), source: `Item ${index}`,
+    mode: 'new', productId: '', newName: `Item ${index}`, newSku: `BULK-${index}`, sellingPrice: '200', quantity: index === 127 ? '' : '4' }));
+  mock.saved!.sourceRows = mock.saved!.rows.map(row => ({ name: row.newName }));
+  const { host } = await mount();
+  expect(host.querySelectorAll('article')).toHaveLength(1);
+  expect(host.textContent).toContain('Item 127');
+  await act(() => button(host, 'All items 128').click());
+  expect(host.querySelectorAll('article')).toHaveLength(20);
+  expect(host.querySelectorAll('article select')).toHaveLength(0);
+  await act(() => button(host, 'Edit item').click());
+  expect(host.querySelectorAll('article select')).toHaveLength(3);
+  await act(() => includes(host)[0].click());
+  await act(() => button(host, 'Next page').click());
+  expect(host.querySelectorAll('article select')).toHaveLength(0);
+  await act(() => includes(host)[0].click());
+  await act(() => checkbox(host, 'I checked').click());
+  await act(async () => { button(host, 'Review exact stock changes').click(); });
+  expect(mock.preview.mock.calls[0][2]).toEqual([0, 20]);
+  expect(mock.approve).not.toHaveBeenCalled();
+});
+
+it('journals a qualified duplicate as a source-linked merge without selecting its donor', async () => {
+  mock.saved!.rows!.push({ ...baseRow(0), receiptId: 'job:1', quantity: '3' });
+  mock.saved!.sourceRows.push({ ...sourceRows[0], opening_stock: '3', source_reference: 'CSV row 3' });
+  const { host } = await mount();
+  expect(includes(host).every(input => input.disabled)).toBe(true);
+  await act(() => button(host, 'Compare repeated rows').click());
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(dialog.textContent).toContain('CSV row 3');
+  await act(async () => { button(dialog, 'Combine confirmed quantities').click(); });
+  expect(mock.saved!.rows?.[0].quantity).toBe('7');
+  expect(mock.saved!.rows?.[1]).toMatchObject({ quantity: '3', productId: '', resolution: { kind: 'combined_duplicate', target_row_index: 0 } });
+  expect(includes(host)).toHaveLength(1);
+  expect(includes(host)[0].disabled).toBe(false);
+  expect(mock.execute).not.toHaveBeenCalled();
+});
+
+it('lets a duplicate choice queue behind an earlier account save without receiving stock', async () => {
+  mock.saved!.rows = [baseRow(0), { ...baseRow(0), receiptId: 'job:1' }, { ...baseRow(1), receiptId: 'job:2' }];
+  mock.saved!.sourceRows = [sourceRows[0], sourceRows[0], { name: 'Beans', sku: 'BEANS' }];
+  const { host } = await mount();
+  const earlierSave = deferred<StockReviewDraft>();
+  mock.serverSave.mockImplementationOnce(() => earlierSave.promise);
+  const quantity = Array.from(host.querySelectorAll<HTMLInputElement>('input[type=number]')).filter(input => input.closest('label')?.textContent?.includes('Quantity physically received')).at(-1)!;
+  await act(() => quantity.focus());
+  await changeInput(quantity, '6');
+  await act(() => quantity.blur());
+  expect(mock.serverSave).toHaveBeenCalledOnce();
+  await act(() => button(host, 'Compare repeated rows').click());
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(button(dialog, 'Keep this row and set aside the other').disabled).toBe(false);
+  expect(button(dialog, 'Combine confirmed quantities').disabled).toBe(false);
+  await act(() => button(dialog, 'Keep this row and set aside the other').click());
+  expect(button(dialog, 'Combine confirmed quantities').disabled).toBe(true);
+  expect(mock.serverSave).toHaveBeenCalledOnce();
+  await act(async () => { earlierSave.resolve({ ...mock.saved!, serverRevision: 1, dirty: false }); });
+  expect(mock.saved!.rows?.[2].quantity).toBe('6');
+  expect(mock.saved!.rows?.[0].quantity).toBe('4');
+  expect(mock.saved!.rows?.[1].resolution?.kind).toBe('excluded_duplicate');
+  expect(mock.serverSave).toHaveBeenCalledTimes(2);
+  expect(mock.approve).not.toHaveBeenCalled();
+  expect(mock.execute).not.toHaveBeenCalled();
+});
+
+it('leaves both repeated rows unchanged if either row changes before a queued choice runs', async () => {
+  mock.saved!.rows = [baseRow(0), { ...baseRow(0), receiptId: 'job:1' }, { ...baseRow(1), receiptId: 'job:2' }];
+  mock.saved!.sourceRows = [sourceRows[0], sourceRows[0], { name: 'Beans', sku: 'BEANS' }];
+  const { host } = await mount();
+  const earlierSave = deferred<StockReviewDraft>();
+  mock.serverSave.mockImplementationOnce(() => earlierSave.promise);
+  const quantity = Array.from(host.querySelectorAll<HTMLInputElement>('input[type=number]')).filter(input => input.closest('label')?.textContent?.includes('Quantity physically received')).at(-1)!;
+  await act(() => quantity.focus());
+  await changeInput(quantity, '6');
+  await act(() => quantity.blur());
+  await act(() => button(host, 'Compare repeated rows').click());
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  await act(() => button(dialog, 'Combine confirmed quantities').click());
+  const latest = clone(mock.saved!);
+  latest.rows![1].quantity = '2';
+  await act(async () => { earlierSave.resolve({ ...latest, serverRevision: 2, dirty: false }); });
+  expect(dialog.textContent).toContain('These rows changed while saving');
+  expect(button(dialog, 'Combine confirmed quantities').disabled).toBe(false);
+  expect(mock.save).toHaveBeenCalledOnce();
+  expect(mock.serverSave).toHaveBeenCalledOnce();
+  expect(mock.approve).not.toHaveBeenCalled();
+  expect(mock.execute).not.toHaveBeenCalled();
+});
+
+it('shows a safe recovery action inside a locked duplicate comparison', async () => {
+  mock.saved!.rows!.push({ ...baseRow(0), receiptId: 'job:1' });
+  mock.saved!.sourceRows.push(sourceRows[0]);
+  mock.saved!.conflict = true;
+  const { host } = await mount();
+  await act(() => button(host, 'Compare repeated rows').click());
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(button(dialog, 'Combine confirmed quantities').disabled).toBe(true);
+  expect(dialog.textContent).toContain('Your device edits are kept');
+  await act(async () => { button(dialog, 'Check latest saved review').click(); });
+  expect(mock.load).toHaveBeenLastCalledWith({ ownerId: 'owner', organizationId: 'org' }, { discardLocalEdits: false });
+  expect(mock.execute).not.toHaveBeenCalled();
+});
+
+it('keeps one differently priced line without losing or receiving the deferred source line', async () => {
+  mock.saved!.rows = [{ ...baseRow(0), quantity: '2', unitCost: '120.00' }, { ...baseRow(0), receiptId: 'job:1', quantity: '3', unitCost: '150.00' }];
+  mock.saved!.sourceRows = [{ ...sourceRows[0], source_reference: 'CSV line 8' }, { ...sourceRows[0], source_reference: 'CSV line 9' }];
+  const { host } = await mount();
+  expect(includes(host).every(input => input.disabled)).toBe(true);
+  await act(() => button(host, 'Compare repeated rows').click());
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(dialog.textContent).not.toContain('Combine confirmed quantities');
+  await act(async () => { button(dialog, 'Keep CSV line 8, set aside CSV line 9').click(); });
+  expect(mock.saved!.rows?.[0]).toMatchObject({ quantity: '2', unitCost: '120.00', productId: 'product' });
+  expect(mock.saved!.rows?.[1]).toMatchObject({ quantity: '3', unitCost: '150.00', productId: '', resolution: { kind: 'deferred_duplicate', target_row_index: 0 } });
+  expect(host.textContent).toContain('Set aside for manual receiving');
+  expect(includes(host)).toHaveLength(1);
+  expect(includes(host)[0].disabled).toBe(false);
+  await review(host);
+  expect(mock.preview.mock.calls.at(-1)?.[2]).toEqual([0]);
+  expect(mock.approve).not.toHaveBeenCalled();
+  expect(mock.execute).not.toHaveBeenCalled();
+});
 it('keeps conflicting device edits visible and requires explicit discard before account reload', async () => {
   mock.saved!.conflict = true; mock.saved!.rows![0].quantity = '9'; const { host } = await mount();
   expect(host.textContent).toContain('Your unsaved device corrections are preserved'); expect(includes(host)[0].disabled).toBe(true);
@@ -361,6 +486,22 @@ it('shows device-only edits when the online correction cannot be saved to the ac
   await act(() => quantity.focus()); await changeInput(quantity, '8'); await act(async () => { quantity.blur(); });
   expect(mock.saved?.rows?.[0].quantity).toBe('8'); expect(host.textContent).toContain('Corrections saved on this device');
   expect(mock.execute).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('checks the server once after a rejected save and preserves the edited draft when conflict is %s', async conflict => {
+  const { host } = await mount();
+  const quantity = Array.from(host.querySelectorAll<HTMLInputElement>('input[type=number]')).find(item => item.closest('label')?.textContent?.includes('Quantity physically received'))!;
+  mock.serverSave.mockRejectedValueOnce(new StockReviewRequestError('Reload the saved review', 'REVISION_CONFLICT'));
+  mock.load.mockImplementationOnce(async () => clone({ ...mock.saved!, dirty: conflict, conflict, serverRevision: conflict ? 1 : 2 }));
+  await act(() => quantity.focus());
+  await changeInput(quantity, '8');
+  await act(async () => { quantity.blur(); });
+  expect(quantity.value).toBe('8');
+  expect(mock.load).toHaveBeenCalledTimes(2);
+  expect(mock.serverSave).toHaveBeenCalledOnce();
+  expect(includes(host)[0].disabled).toBe(conflict);
+  expect(host.textContent).toContain(conflict ? 'Your unsaved device corrections are preserved' : 'Review saved to your account');
+  expect(mock.approve).not.toHaveBeenCalled();
 });
 it('saves each typed correction on the device without a server round-trip until field blur', async () => {
   const { host } = await mount();

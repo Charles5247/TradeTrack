@@ -1,13 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { ArrowRight, Check, Clock3, FileText, Receipt, TriangleAlert, WifiOff, X } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { getDB } from '@/lib/offline/db';
 import { loadStockReview, saveStockReview, initializeStockReviewRows, saveServerStockReview,
   previewStockSelection, approveStockSelection, submitStockReviewReceipt, recordStockExecution,
-  resolveFirstStockLocation, stageFirstStockLocation,
+  resolveFirstStockLocation, stageFirstStockLocation, toServerRow,
   type StockReviewDraft, type StockReviewRow, type StockReviewScope } from '@/lib/ai/stock-review-draft';
 import { useAuthStore } from '@/store';
 import { useCopy } from '@/i18n/text';
@@ -22,11 +22,29 @@ import { generateId } from '@/lib/utils/id';
 import { saveWarehouse, WarehouseCreateRejected } from '@/lib/warehouses/save-warehouse';
 import styles from './stock-receiving-review.module.css';
 import { LocalPriceCheck } from './local-price-check';
+import { StockReviewRequestError, type DuplicateResolution } from '@/lib/ai/stock-review-contract';
 
 type Product = { id: string; name: string; sku: string; barcode: string | null; stock_unit: string; cost_price: number; organization_id: string; status?: string | null; medical_stock_managed?: boolean | null };
 type Warehouse = { id: string; name: string; is_main: boolean; organization_id: string; description?: string | null; address?: string | null };
 type ReviewProps = { job: string; rows: ImportRow[]; onBusyChange?: (busy: boolean) => void; onBackToOverview?: () => void; visible?: boolean; localPrices?: boolean; priceWrites?: boolean };
-type RowCorrections = Partial<Pick<StockReviewRow, 'productId' | 'warehouseId' | 'quantity' | 'unitCost' | 'zeroConfirmed' | 'mode' | 'newName' | 'newSku' | 'stockUnit' | 'sellingPrice'>>;
+type RowCorrections = Partial<Pick<StockReviewRow, 'productId' | 'warehouseId' | 'quantity' | 'unitCost' | 'zeroConfirmed' | 'mode' | 'newName' | 'newSku' | 'stockUnit' | 'sellingPrice' | 'resolution'>>;
+const pageSize = 20;
+const emptyRows: StockReviewRow[] = [];
+const resolutionLabels = {
+  combined_duplicate: 'Combined with another row',
+  excluded_duplicate: 'Repeated row set aside',
+  deferred_duplicate: 'Set aside for manual receiving',
+} satisfies Record<DuplicateResolution['kind'], string>;
+
+function ReviewPages({ label, page, length, onPage }: { label: string; page: number; length: number; onPage: (page: number) => void }) {
+  const copy = useCopy();
+  if (length <= pageSize) return null;
+  return <nav aria-label={copy(label)} className={styles.pagination}>
+    <Button variant="outline" disabled={page === 0} onClick={() => onPage(page - 1)}>{copy('Previous page')}</Button>
+    <span role="status">{copy('Showing')} {page * pageSize + 1}–{Math.min(length, (page + 1) * pageSize)} {copy('of')} {length}</span>
+    <Button variant="outline" disabled={(page + 1) * pageSize >= length} onClick={() => onPage(page + 1)}>{copy('Next page')}</Button>
+  </nav>;
+}
 
 function correctedRows(rows: StockReviewRow[], corrections: Map<string, RowCorrections>) {
   return rows.map(row => row.state === 'draft' && corrections.has(row.receiptId)
@@ -73,15 +91,40 @@ function sourceStockUnit(source?: ImportRow): string | undefined {
     ?? (source?.source_unit || source?.stock_unit === 'unknown' ? 'unknown' : undefined);
 }
 
+function comparableDuplicate(first: StockReviewRow, second: StockReviewRow, source: ImportRow[], firstIndex: number, secondIndex: number, unit?: string) {
+  if (!unit || !first.warehouseId || first.warehouseId !== second.warehouseId || first.mode !== second.mode) return false;
+  if (first.mode === 'existing' && (!first.productId || first.productId !== second.productId)) return false;
+  if (first.mode === 'new' && (first.newName.trim().toLowerCase() !== second.newName.trim().toLowerCase()
+    || first.newSku.trim().toLowerCase() !== second.newSku.trim().toLowerCase() || first.stockUnit !== second.stockUnit
+    || costMinor(first.sellingPrice) === null || costMinor(first.sellingPrice) !== costMinor(second.sellingPrice))) return false;
+  const sourceUnits = [sourceStockUnit(source[firstIndex]), sourceStockUnit(source[secondIndex])];
+  if (sourceUnits.some(value => value && value !== unit)) return false;
+  const barcodes = [source[firstIndex]?.barcode, source[secondIndex]?.barcode].map(value => String(value ?? '').trim().toLowerCase());
+  if (barcodes.every(Boolean) && barcodes[0] !== barcodes[1]) return false;
+  const cost = costMinor(first.unitCost);
+  return cost !== null && cost === costMinor(second.unitCost) && (cost > BigInt(0) || (first.zeroConfirmed && second.zeroConfirmed))
+    && validQuantity(first.quantity) && validQuantity(second.quantity);
+}
+
 function initialRows(
   sourceRows: ImportRow[], products: Product[], warehouses: Warehouse[], job: string, photo: boolean,
 ): StockReviewRow[] {
   const mainLocations = warehouses.filter(item => item.is_main);
   const main = warehouses.length === 1 ? warehouses[0].id : mainLocations.length === 1 ? mainLocations[0].id : '';
+  const byIdentifier = new Map<string, Product[]>();
+  for (const product of products) {
+    for (const [field, value] of Object.entries({ barcode: product.barcode, sku: product.sku, name: product.name })) {
+      if (!value) continue;
+      const key = `${field}:${value.toLowerCase()}`;
+      const matches = byIdentifier.get(key);
+      if (matches) matches.push(product);
+      else byIdentifier.set(key, [product]);
+    }
+  }
   return sourceRows.map((source, index) => {
     const name = String(source.name || '').trim(), sku = String(source.sku || '').trim(), barcode = String(source.barcode || '').trim();
-    const candidates = products.filter(product => !!(barcode && product.barcode?.toLowerCase() === barcode.toLowerCase())
-      || !!(sku && product.sku?.toLowerCase() === sku.toLowerCase()) || !!(name && product.name.toLowerCase() === name.toLowerCase()));
+    const candidates = Array.from(new Set([`barcode:${barcode.toLowerCase()}`, `sku:${sku.toLowerCase()}`, `name:${name.toLowerCase()}`]
+      .flatMap(key => byIdentifier.get(key) ?? [])));
     const product = candidates.length === 1 ? candidates[0] : undefined;
     const printedUnit = sourceStockUnit(source);
     const stockUnit = printedUnit && printedUnit !== 'unknown' ? printedUnit : (printedUnit || photo) ? '' : 'piece';
@@ -136,9 +179,11 @@ const SOURCE_LABELS = {
 
 function SourceEvidence({ draft, rowIndex }: { draft: StockReviewDraft; rowIndex?: number }) {
   const copy = useCopy();
+  const [showOriginal, setShowOriginal] = useState(false);
   const source = draft.source;
-  const extracted = rowIndex === undefined ? draft.sourceRows : draft.sourceRows.slice(rowIndex, rowIndex + 1);
-  const total = rowIndex === undefined ? extractedTotal(extracted) : null;
+  const large = draft.sourceRows.length > pageSize;
+  const extracted = rowIndex === undefined ? draft.sourceRows.slice(0, large ? 8 : pageSize) : draft.sourceRows.slice(rowIndex, rowIndex + 1);
+  const total = rowIndex === undefined ? extractedTotal(draft.sourceRows) : null;
   return <div className={styles.sourcePaper}>
     <div className={styles.sourcePaperHeading}>
       <strong>{copy(source ? SOURCE_LABELS[source.kind] : 'Stock list')}</strong>
@@ -157,10 +202,11 @@ function SourceEvidence({ draft, rowIndex }: { draft: StockReviewDraft; rowIndex
           <strong>{line === null ? '—' : money(line)}</strong></div>
       </div>;
     })}
+    {large && rowIndex === undefined && <p>{copy('Showing the first eight lines. Use View source on any item to see its original line.')}</p>}
     {total !== null && <div className={styles.sourceTotal}><span>{copy('Extracted total')}</span><strong>{money(total)}</strong></div>}
-    {source?.evidence_available && source.text !== null ? <details className={styles.sourceOriginal}>
+    {source?.evidence_available && source.text !== null ? <details className={styles.sourceOriginal} onToggle={event => setShowOriginal(event.currentTarget.open)}>
       <summary>{copy('Original source evidence')}</summary>
-      <pre tabIndex={0}>{source.text}</pre>
+      {(!large || showOriginal) && <pre tabIndex={0}>{source.text}</pre>}
       {source.kind === 'xlsx' && <p>{copy('This is the spreadsheet text captured for the review. The original workbook is not stored here.')}</p>}
     </details> : <p className={styles.sourceOriginal}>{copy('The original file or text is unavailable here. Check the extracted rows against your delivery.')}</p>}
     {source?.hash && <details className={styles.sourceReference}>
@@ -190,14 +236,26 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
   const mounted = useRef(true), working = useRef(false);
   const corrections = useRef(new Map<string, RowCorrections>());
   const saving = useRef(false), flushRequested = useRef(false);
+  const queuedDuplicate = useRef<(() => void) | null>(null);
+  const [duplicateQueued, setDuplicateQueued] = useState(false);
   const [savingCorrections, setSavingCorrections] = useState(false), [correctionError, setCorrectionError] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]), [physicalReceived, setPhysicalReceived] = useState(false);
   const [loading, setLoading] = useState(true), [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [catalogError, setCatalogError] = useState(''), [reviewing, setReviewing] = useState(false), [reload, setReload] = useState(0);
-  const [filter, setFilter] = useState<'all' | 'attention' | 'ready'>('all');
+  const [filter, setFilter] = useState<'all' | 'attention' | 'ready' | null>(null);
   const [focusedRow, setFocusedRow] = useState<string | null>(null);
+  const [editor, setEditor] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [deliveryReference, setDeliveryReference] = useState('');
+  const [checkDelivery, setCheckDelivery] = useState(false);
+  const [distinctDelivery, setDistinctDelivery] = useState(false);
+  const [resolutionNotice, setResolutionNotice] = useState('');
+  const [page, setPage] = useState(0);
+  const [approvalPage, setApprovalPage] = useState(0);
+  const [resultPage, setResultPage] = useState(0);
   const [resultRequested, setResultRequested] = useState(false);
   const [editingRemaining, setEditingRemaining] = useState(false);
+  const previouslyOnline = useRef(isOnline);
   const heading = useRef<HTMLHeadingElement>(null);
   const { ownerId, organizationId } = scope;
   const sameAccount = useCallback(() => {
@@ -265,6 +323,9 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
     void action().catch(async cause => {
       if (!sameAccount()) return;
       setError(cause instanceof Error ? cause.message : 'This stock change has not been confirmed.');
+      if (cause instanceof StockReviewRequestError && ['DELIVERY_REFERENCE_REQUIRED', 'DELIVERY_DISTINCT_CONFIRMATION_REQUIRED'].includes(cause.code)) {
+        setCheckDelivery(true); setDistinctDelivery(false);
+      }
       // Recover cached pending approval/operations after a lost response without dispatching them.
       try { const saved = await loadStockReview(scope); if (saved && sameAccount()) accept(saved); } catch { /* Retain the current review and original error. */ }
     }).finally(() => { working.current = false; if (sameAccount()) setBusy(false); });
@@ -278,7 +339,7 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
     void (async () => {
       while (sameAccount()) {
         const active = current.current;
-        if (!active?.rows || active.pendingApproval || active.conflict) return;
+        if (!active?.rows || active.pendingApproval) return;
         if (corrections.current.size) {
           const batch = new Map(corrections.current); corrections.current.clear();
           try { accept(await saveStockReview(scope, active, correctedRows(active.rows, batch))); }
@@ -296,12 +357,20 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
           }
           continue;
         }
-        if (!flushRequested.current) return;
+        if (active.conflict || !flushRequested.current) return;
         flushRequested.current = false;
         if (navigator.onLine && active.dirty && !active.rows.some(row => row.state !== 'draft' && row.state !== 'saved')) {
           try { accept(await saveServerStockReview(scope, active)); }
           catch (cause) {
             if (!sameAccount()) return;
+            if (cause instanceof StockReviewRequestError && cause.code === 'REVISION_CONFLICT') {
+              const latest = await loadStockReview(scope).catch(() => null);
+              if (!sameAccount()) return;
+              if (latest?.job === active.job && !latest.syncError) {
+                accept(latest);
+                continue;
+              }
+            }
             const message = cause instanceof Error ? cause.message : 'Corrections were not saved to your account.';
             accept({ ...active, syncError: message });
           }
@@ -314,32 +383,57 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
       // A new event can arrive after the loop returns but before this microtask.
       const active = current.current;
       if (!deviceFailed && active?.rows && !active.pendingApproval && !active.conflict
-        && (corrections.current.size || flushRequested.current)) saveCorrections();
+        && (corrections.current.size || flushRequested.current)) {
+        saveCorrections();
+        return;
+      }
+      const choice = queuedDuplicate.current;
+      if (choice) {
+        queuedDuplicate.current = null;
+        setDuplicateQueued(false);
+        if (deviceFailed || !active?.rows || active.pendingApproval || active.conflict) {
+          setResolutionNotice(copy('Your choice was not applied. Resolve the draft save issue, then compare these rows again.'));
+        } else choice();
+      }
     });
   };
   const flushCorrections = () => {
     if (working.current || !sameAccount()) return;
     flushRequested.current = true; saveCorrections();
   };
-  const edit = (receiptId: string, changes: RowCorrections, discrete = false) => {
+  const editRows = (updates: Map<string, RowCorrections>, discrete = false) => {
     const active = current.current;
     if (working.current || !sameAccount() || !active?.rows || active.pendingApproval || active.conflict
-      || active.rows.find(row => row.receiptId === receiptId)?.state !== 'draft') return;
-    corrections.current.set(receiptId, { ...corrections.current.get(receiptId), ...changes });
-    setDraft(value => value?.rows ? { ...value, rows: correctedRows(value.rows, new Map([[receiptId, changes]])), dirty: true, selection: undefined } : value);
-    setReviewing(false); setSelectedIds([]); setPhysicalReceived(false);
+      || Array.from(updates).some(([id]) => active.rows?.find(row => row.receiptId === id)?.state !== 'draft')) return false;
+    for (const [id, changes] of updates) corrections.current.set(id, { ...corrections.current.get(id), ...changes });
+    setDraft(value => value?.rows ? { ...value, rows: correctedRows(value.rows, updates), dirty: true, selection: undefined } : value);
+    setReviewing(false); setSelectedIds(ids => ids.filter(id => !updates.has(id))); setPhysicalReceived(false);
     if (discrete) flushRequested.current = true;
     saveCorrections();
+    return true;
   };
-  const rows = draft?.rows || [];
-  const selectableProducts = products.filter(availableProduct);
-  const productById = new Map(selectableProducts.map(product => [product.id, product]));
-  const warehouseById = new Map(warehouses.map(warehouse => [warehouse.id, warehouse]));
-  const productNames = new Set(products.map(product => product.name.trim().toLowerCase()));
-  const productSkus = new Set(products.map(product => product.sku.trim().toLowerCase()));
+  const edit = (receiptId: string, changes: RowCorrections, discrete = false) => editRows(new Map([[receiptId, changes]]), discrete);
+  const rows = draft?.rows || emptyRows;
+  const bulk = rows.length > pageSize;
+  const selectableProducts = useMemo(() => products.filter(availableProduct), [products]);
+  const productById = useMemo(() => new Map(selectableProducts.map(product => [product.id, product])), [selectableProducts]);
+  const warehouseById = useMemo(() => new Map(warehouses.map(warehouse => [warehouse.id, warehouse])), [warehouses]);
+  const productNames = useMemo(() => new Set(products.map(product => product.name.trim().toLowerCase())), [products]);
+  const productSkus = useMemo(() => new Set(products.map(product => product.sku.trim().toLowerCase())), [products]);
   const seen = new Map<string, Set<string>>();
   const keysByRow = new Map<string, string[]>();
+  const resolvedByTarget = new Map<number, number[]>();
+  const sourceIndexById = new Map<string, number>();
+  rows.forEach((row, index) => {
+    sourceIndexById.set(row.receiptId, index);
+    if (!row.resolution) return;
+    const targetIndex = row.resolution.target_row_index;
+    const contributors = resolvedByTarget.get(targetIndex) ?? [];
+    contributors.push(index);
+    resolvedByTarget.set(targetIndex, contributors);
+  });
   for (const row of rows) {
+    if (row.resolution) continue;
     const keys = row.mode === 'new'
       ? [row.newName.trim() && `name:${row.newName.trim().toLowerCase()}`, row.newSku.trim() && `sku:${row.newSku.trim().toLowerCase()}`]
       : [row.productId && `product:${row.productId}`];
@@ -350,36 +444,57 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
       seen.get(key)!.add(row.receiptId);
     }
   }
-  const issuesByRow = new Map(rows.filter(row => row.state === 'draft').map(row => {
+  const issuesByRow = new Map(rows.filter(row => row.state === 'draft' && !row.resolution).map(row => {
     const issues = rowIssues(row, productById.get(row.productId), warehouseById.get(row.warehouseId));
     if (row.mode === 'new' && (productNames.has(row.newName.trim().toLowerCase()) || productSkus.has(row.newSku.trim().toLowerCase())))
       issues.push('A product with this name or SKU is already in your catalog. Match it before receiving.');
     if (keysByRow.get(row.receiptId)?.some(key => (seen.get(key)?.size ?? 0) > 1))
-      issues.push('This product appears on multiple lines. Check the quantities and clear the extra product matches before receiving.');
+      issues.push('This product appears on multiple lines. Editing saves the draft. Choose Compare repeated rows to resolve the repeat.');
     return [row.receiptId, issues] as const;
   }));
   const eligible = (row: StockReviewRow) => !catalogError && issuesByRow.get(row.receiptId)?.length === 0;
-  const selected = rows.filter(row => selectedIds.includes(row.receiptId) && eligible(row));
-  const needsAttention = rows.filter(row => row.state === 'draft' && (!eligible(row) || !!row.error));
+  const selectedIdSet = new Set(selectedIds);
+  const selected = rows.filter(row => selectedIdSet.has(row.receiptId) && eligible(row));
+  const needsAttention = rows.filter(row => row.state === 'draft' && !row.resolution && (!eligible(row) || !!row.error));
   const readyRows = rows.filter(row => eligible(row) && !row.error);
   const completedCount = rows.filter(row => row.state === 'saved').length;
   const pendingApprovalRows = new Set(draft?.pendingApproval?.groups.map(group => group.row_index));
   const awaitingResult = (row: StockReviewRow, index: number) => row.state === 'queued' || row.state === 'confirmation_pending'
     || (row.state === 'draft' && pendingApprovalRows.has(index));
   const pendingCount = rows.filter(awaitingResult).length;
-  const remainingCount = rows.length - completedCount - pendingCount;
-  const visibleRows = rows.filter(row => filter === 'all' || row.state !== 'draft' || row.receiptId === focusedRow
-    || selectedIds.includes(row.receiptId) || (filter === 'attention' ? needsAttention : readyRows).includes(row));
+  const remainingCount = rows.filter((row, index) => row.state === 'draft' && !row.resolution && !pendingApprovalRows.has(index)).length;
+  const currentFilter = filter ?? (bulk ? (needsAttention.length ? 'attention' : 'ready') : 'all');
+  const attentionSet = new Set(needsAttention);
+  const readySet = new Set(readyRows);
+  const search = query.trim().toLowerCase();
+  const visibleRows = rows.map((row, index) => ({ row, index })).filter(({ row }) =>
+    (currentFilter === 'all' || row.receiptId === focusedRow || row.receiptId === editor
+      || (currentFilter === 'attention' ? attentionSet : readySet).has(row))
+    && (!search || [row.source, row.newName, row.newSku, productById.get(row.productId)?.name, productById.get(row.productId)?.sku]
+      .some(value => value?.toLowerCase().includes(search))));
+  const currentPage = Math.min(page, Math.max(0, Math.ceil(visibleRows.length / pageSize) - 1));
+  const pageRows = visibleRows.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
   const selection = reviewing && !draft?.pendingApproval ? draft?.selection : undefined;
   const hasOutcome = resultRequested || !!draft?.pendingApproval || pendingCount > 0 || completedCount > 0;
   const stage = selection ? 'approval' : draft?.pendingApproval || (hasOutcome && !editingRemaining) ? 'result' : 'review';
   const locked = loading || busy || !!draft?.pendingApproval || !!draft?.conflict;
   const actionsLocked = locked || savingCorrections || correctionError;
+  const duplicateActionsLocked = locked || correctionError || duplicateQueued;
   const onlineActionsLocked = actionsLocked || !isOnline;
   const missingLocation = rows.some(row => row.state === 'draft' && !row.warehouseId);
   useEffect(() => {
     if (!loading && visible) heading.current?.focus();
   }, [loading, stage, visible]);
+  useEffect(() => {
+    const reconnected = isOnline && !previouslyOnline.current;
+    previouslyOnline.current = isOnline;
+    if (reconnected && catalogError && !working.current && !saving.current && !corrections.current.size) {
+      queueMicrotask(() => {
+        if (!sameAccount() || working.current || saving.current || corrections.current.size) return;
+        setLoading(true); setReload(value => value + 1);
+      });
+    }
+  }, [catalogError, isOnline, sameAccount]);
 
   const setupFirstLocation = () => run(async () => {
     const active = current.current;
@@ -480,7 +595,8 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
     if (!navigator.onLine) throw new Error('Reconnect to review current stock changes.');
     if (!physicalReceived || !current.current || selected.length === 0) return;
     const indices = selected.map(row => rows.indexOf(row));
-    accept(await previewStockSelection(scope, current.current, indices)); setReviewing(true);
+    const next = await previewStockSelection(scope, current.current, indices, deliveryReference, distinctDelivery);
+    accept(next); setDeliveryReference(next.selection?.delivery_reference ?? deliveryReference); setApprovalPage(0); setReviewing(true);
   });
   const execute = async (index: number) => {
     if (!sameAccount()) throw new Error('The signed-in account changed. Reopen this review.');
@@ -497,6 +613,7 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
     if (!active?.selection || !reviewing) return;
     const indices = active.selection.groups.map(group => group.row_index);
     const approved = accept(await approveStockSelection(scope, active));
+    setResultPage(0);
     setResultRequested(true);
     setEditingRemaining(false);
     setReviewing(false); setSelectedIds([]); setPhysicalReceived(false);
@@ -543,6 +660,69 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
     {row.changes?.map(change => <p key={change.field} className={styles.rowError}>{change.field}: {copy('Reviewed')} {display(change.reviewed)} → {copy('Current')} {display(change.current)}. {copy('Check the proposed row above and review again.')}</p>)}
   </>;
   const selectionTotal = selected.reduce((sum, row) => sum + (lineTotalMinor(row.quantity, row.unitCost) ?? BigInt(0)), BigInt(0));
+  const sourceReference = (index: number) => draft?.sourceRows[index]?.source_reference || `${copy('Source row')} ${index + 1}`;
+  const resolveDuplicate = (target: StockReviewRow, targetIndex: number, donor: StockReviewRow, kind: DuplicateResolution['kind']) => {
+    const donorIndex = sourceIndexById.get(donor.receiptId);
+    if (donorIndex === undefined || queuedDuplicate.current) return;
+    const applyChoice = () => {
+      const latest = current.current;
+      const stillMatches = (index: number, expected: StockReviewRow) => {
+        const actual = latest?.rows?.[index];
+        return actual?.state === 'draft' && !actual.resolution && actual.receiptId === expected.receiptId
+          && JSON.stringify(toServerRow(actual, index)) === JSON.stringify(toServerRow(expected, index));
+      };
+      if (!stillMatches(targetIndex, target) || !stillMatches(donorIndex, donor)) {
+        setResolutionNotice(copy('These rows changed while saving. Check both rows again before choosing.'));
+        return;
+      }
+      const updates = new Map<string, RowCorrections>([[donor.receiptId, { mode: 'existing', productId: '', resolution: {
+        kind, target_row_index: targetIndex, original_mode: donor.mode, original_product_id: donor.productId || null,
+      } }]]);
+      updates.set(target.receiptId, kind === 'combined_duplicate' ? { quantity: String(Number(target.quantity) + Number(donor.quantity)) } : {});
+      if (!editRows(updates, true)) return;
+      setResolutionNotice(copy(kind === 'combined_duplicate' ? 'Rows combined in the draft. Review the new quantity before approving.'
+        : kind === 'deferred_duplicate' ? 'One row was set aside for manual receiving. Check the remaining row before approving it.'
+          : 'Repeated row set aside. Its source stays in the draft.'));
+      requestAnimationFrame(() => heading.current?.focus());
+    };
+    setResolutionNotice('');
+    if (saving.current) {
+      queuedDuplicate.current = applyChoice;
+      setDuplicateQueued(true);
+    } else applyChoice();
+  };
+  const restoreDuplicate = (donor: StockReviewRow) => {
+    const resolution = donor.resolution;
+    if (!resolution) return;
+    const target = rows[resolution.target_row_index];
+    if (target?.state !== 'draft') return;
+    const updates = new Map<string, RowCorrections>([[donor.receiptId, { mode: resolution.original_mode,
+      productId: resolution.original_product_id ?? '', resolution: undefined }]]);
+    updates.set(target.receiptId, resolution.kind === 'combined_duplicate'
+      ? { quantity: String(Number(target.quantity) - Number(donor.quantity)) } : {});
+    editRows(updates, true);
+  };
+  const resultLines = rows.map((row, index) => ({ row, index }));
+  if (bulk) resultLines.sort((a, b) => Number(awaitingResult(b.row, b.index)) - Number(awaitingResult(a.row, a.index))
+    || Number(b.row.state === 'saved') - Number(a.row.state === 'saved'));
+  const reviewActions = rows.some(row => row.state === 'draft' && !row.resolution) && <div className={styles.reviewActions}>
+    <label className={styles.reviewSearch}>{copy('Delivery reference (optional)')}
+      <Input value={deliveryReference} maxLength={120} disabled={locked} onChange={event => { setDeliveryReference(event.target.value); setDistinctDelivery(false); }} />
+      <small>{copy('Use an invoice or delivery number to help detect stock already received.')}</small>
+    </label>
+    {checkDelivery && <label className={styles.physical}>
+      <input type="checkbox" checked={distinctDelivery} disabled={locked || !deliveryReference.trim()} onChange={event => setDistinctDelivery(event.target.checked)} />
+      <span><strong>{copy('This is a different delivery from the one already reviewed')}</strong>
+        <small>{copy('Check the earlier receipt first. Only continue if these goods arrived in a separate delivery with its own reference.')}</small></span>
+    </label>}
+    <label className={styles.physical}><input type="checkbox" disabled={locked || correctionError} checked={physicalReceived} onChange={event => setPhysicalReceived(event.target.checked)} />
+      <span><strong>{copy('I checked that these goods have arrived')}</strong><small>{copy('Only receive stock physically delivered to the selected warehouses.')}</small></span>
+    </label>
+    <div className={styles.reviewAction}>
+      <div role="status"><strong>{selected.length} {copy(selected.length === 1 ? 'item selected' : 'items selected')}</strong><span>{money(selectionTotal)} {copy('receipt cost')}</span></div>
+      <Button disabled={onlineActionsLocked || selected.length === 0 || !physicalReceived || (checkDelivery && !distinctDelivery)} onClick={prepare}>{copy('Review exact stock changes')}<ArrowRight aria-hidden="true" /></Button>
+    </div>
+  </div>;
 
   return <section className={styles.review} aria-label={copy('Review stock receiving')}>
     <header className={styles.heading}>
@@ -632,22 +812,31 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
                 <div role="group" aria-label={copy('Filter stock review items')} className={styles.filters}>
                   {([{ key: 'all', name: 'All items', count: rows.length }, { key: 'ready', name: 'Ready', count: readyRows.length },
                     { key: 'attention', name: 'To check', count: needsAttention.length }] as const).map(item =>
-                    <Button key={item.key} type="button" variant="ghost" aria-pressed={filter === item.key} onClick={() => setFilter(item.key)}>
+                    <Button key={item.key} type="button" variant="ghost" aria-pressed={currentFilter === item.key} onClick={() => {
+                      setFilter(item.key); setPage(0); setEditor(null);
+                    }}>
                       {copy(item.name)} <span>{item.count}</span>
                     </Button>)}
                 </div>
-                <Button variant="ghost" disabled={locked || correctionError || readyRows.length === 0} onClick={() => {
+                <Button variant="ghost" aria-describedby={bulk ? 'stock-ready-selection-scope' : undefined} disabled={locked || correctionError || readyRows.length === 0} onClick={() => {
                   if (working.current || !sameAccount()) return;
                   setSelectedIds(readyRows.map(row => row.receiptId)); setPhysicalReceived(false);
                 }}><Check aria-hidden="true" />{copy('Select ready')}</Button>
               </div>
+              {bulk && <p id="stock-ready-selection-scope" className={styles.rowSummary}>{copy('Select ready includes ready items across all pages.')}</p>}
+              {bulk && <label className={styles.reviewSearch}>{copy('Find an item by name or SKU')}
+                <Input type="search" value={query} onChange={event => { setQuery(event.target.value); setPage(0); setEditor(null); }} />
+              </label>}
+              {bulk && reviewActions}
+              {resolutionNotice && <p role="status" className={styles.notice}>{resolutionNotice}</p>}
               {needsAttention.length > 0 && <p className={styles.attentionHint}><TriangleAlert aria-hidden="true" />
                 {needsAttention.length} {copy(needsAttention.length === 1 ? 'item needs a check.' : 'items need a check.')} {copy('You can receive other ready items first.')}
               </p>}
-              {!visibleRows.length && <div role="status" className={styles.empty}><Check aria-hidden="true" /><h2>{copy('No items in this view')}</h2><p>{copy('Choose All items to see the full review.')}</p></div>}
+              {!visibleRows.length && <div role="status" className={styles.empty}><Check aria-hidden="true" /><h2>{copy('No items in this view')}</h2>
+                <p>{copy(search ? 'Clear your search or choose another filter.' : 'Choose All items to see the full review.')}</p></div>}
+              <ReviewPages label="Stock review pages" page={currentPage} length={visibleRows.length} onPage={next => { setPage(next); setEditor(null); }} />
               <div className={styles.itemStack}>
-                {rows.map((row, index) => {
-                  if (!visibleRows.includes(row)) return null;
+                {pageRows.map(({ row, index }) => {
                   const product = productById.get(row.productId);
                   const warehouse = warehouseById.get(row.warehouseId);
                   const name = row.mode === 'new' ? row.newName || row.source : product?.name || row.source;
@@ -655,20 +844,32 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
                   const sku = row.mode === 'new' ? row.newSku : product?.sku;
                   const matchNeeded = row.mode === 'new' || !product || !warehouse;
                   const fieldIssues = issuesByRow.get(row.receiptId) ?? [];
-                  const attention = needsAttention.includes(row);
+                  const attention = attentionSet.has(row);
+                  const contributors = resolvedByTarget.get(index);
+                  const editing = !row.resolution && !contributors?.length && (!bulk || editor === row.receiptId);
                   const total = lineTotalMinor(row.quantity, row.unitCost);
                   const printedUnit = sourceStockUnit(draft?.sourceRows[index]);
                   const unitNeedsCheck = printedUnit === 'unknown' || (!!printedUnit && printedUnit !== unit)
                     || (draft?.source?.kind === 'image' && !printedUnit);
-                  const label = row.state === 'saved' ? 'Stock saved' : row.state !== 'draft' ? 'Receipt confirmation pending'
+                  const relatedIndex = row.state === 'draft' && !row.resolution ? keysByRow.get(row.receiptId)?.flatMap(key => [...(seen.get(key) ?? [])])
+                    .map(id => sourceIndexById.get(id)).find(otherIndex => otherIndex !== undefined && otherIndex !== index && rows[otherIndex]?.state === 'draft' && !resolvedByTarget.has(otherIndex)) : undefined;
+                  const related = relatedIndex === undefined ? undefined : rows[relatedIndex];
+                  const comparable = related && relatedIndex !== undefined && draft && comparableDuplicate(row, related, draft.sourceRows, index, relatedIndex, unit);
+                  const canCombine = comparable && related && Number(row.quantity) + Number(related.quantity) <= 2147483647;
+                  const canExclude = comparable && related && !contributors?.some(contributor => rows[contributor].resolution?.kind === 'combined_duplicate')
+                    && Number(row.quantity) === Number(related.quantity);
+                  const canDefer = !comparable && related && row.mode === 'existing' && related.mode === 'existing'
+                    && row.productId === related.productId && row.warehouseId === related.warehouseId && rowIssues(row, product, warehouse).length === 0;
+                  const label = row.resolution ? resolutionLabels[row.resolution.kind]
+                    : row.state === 'saved' ? 'Stock saved' : row.state !== 'draft' ? 'Receipt confirmation pending'
                     : !eligible(row) || row.error ? (matchNeeded ? 'Check product' : 'Check values') : 'Ready to review';
                   return <article key={row.receiptId} className={styles.item} data-attention={attention}
                     onFocus={() => setFocusedRow(row.receiptId)} onBlur={event => {
                       if (!event.currentTarget.contains(event.relatedTarget)) setFocusedRow(null);
                     }}>
                     <div className={styles.itemTop}>
-                      {row.state === 'draft' ? <label className={styles.itemSelection}>
-                        <input type="checkbox" checked={selectedIds.includes(row.receiptId)}
+                      {row.state === 'draft' && !row.resolution ? <label className={styles.itemSelection}>
+                        <input type="checkbox" checked={selectedIdSet.has(row.receiptId)}
                           disabled={locked || correctionError || !eligible(row)}
                           aria-label={`${copy('Include this row')}: ${name}`}
                           onChange={event => {
@@ -683,7 +884,24 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
                       <span className={styles.pill} data-tone={row.state === 'saved' ? 'success' : attention || row.state !== 'draft' ? 'warning' : undefined}>{copy(label)}</span>
                     </div>
 
-                    {row.state === 'draft' && <>
+                    {row.state === 'draft' && !editing && !row.resolution && <div className={styles.rowSummary}>
+                      <span>{sourceReference(index)} · {row.quantity || '—'} {unit && copy(unit)} · {total === null ? '—' : money(total)}</span>
+                      {fieldIssues.length > 0 && <span>{copy(fieldIssues[0])}</span>}
+                    </div>}
+                    {row.resolution && <div className={styles.rowSummary}>
+                      <span>{copy('Related to')} {sourceReference(row.resolution.target_row_index)}.</span>
+                      {rows[row.resolution.target_row_index]?.state === 'draft' && <Button variant="outline" disabled={actionsLocked} onClick={() => restoreDuplicate(row)}>{copy('Restore this row')}</Button>}
+                    </div>}
+                    {!!contributors?.length && <div className={styles.rowSummary}>
+                      <span>{copy('Related source rows')}: {contributors.map(sourceReference).join(', ')}</span>
+                      {row.state === 'draft' && <>
+                        <small>{copy('Restore a related row before editing these matched details.')}</small>
+                        <Button variant="ghost" onClick={() => {
+                          setQuery(''); setFilter('all'); setEditor(null); setPage(Math.floor(contributors[0] / pageSize));
+                        }}>{copy('Show related rows')}</Button>
+                      </>}
+                    </div>}
+                    {row.state === 'draft' && editing && <>
                       <details className={styles.match} data-attention={matchNeeded} open={matchNeeded || undefined}>
                         <summary>{copy(row.mode === 'new' ? 'Check new product details' : matchNeeded ? 'Check product and receiving location' : 'Edit product or warehouse')}</summary>
                         <div className={styles.matchFields}>
@@ -739,6 +957,42 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
                     {rowWarnings(row)}
                     <footer className={styles.itemFooter}>
                       <span>{warehouse ? <>{copy('Receive into')} <strong>{warehouse.name}</strong></> : <>{copy('Extracted source row')} {index + 1}</>}</span>
+                      {bulk && row.state === 'draft' && !row.resolution && !contributors?.length && <Button variant="ghost" aria-expanded={editing} onClick={() => {
+                        setFilter(currentFilter); setEditor(editing ? null : row.receiptId);
+                      }}>{copy(editing ? 'Close editor' : 'Edit item')}</Button>}
+                      {related && relatedIndex !== undefined && draft && visible && <Dialog>
+                        <DialogTrigger asChild><Button variant="ghost">{copy('Compare repeated rows')}</Button></DialogTrigger>
+                        <DialogContent className={styles.sourceDialog}>
+                          <DialogTitle>{copy('Compare repeated rows')}</DialogTitle>
+                          <DialogDescription>{copy('Check each original line and the goods that arrived.')}</DialogDescription>
+                          <div className={styles.duplicateLines}>{[index, relatedIndex].map(sourceIndex => {
+                            const original = draft.sourceRows[sourceIndex];
+                            return <div key={sourceIndex}><strong>{sourceReference(sourceIndex)}</strong>
+                              <p>{original?.name} · {original?.sku || '—'}{original?.barcode ? ` · ${original.barcode}` : ''}</p>
+                              <p>{String(original?.opening_stock ?? '—')} {String(original?.source_unit ?? original?.stock_unit ?? '')} · ₦{String(original?.cost_price ?? '—')}</p>
+                              <p>{copy('Reviewed')}: {rows[sourceIndex].quantity || '—'} · ₦{rows[sourceIndex].unitCost || '—'} · {warehouseById.get(rows[sourceIndex].warehouseId)?.name || '—'}</p>
+                            </div>;
+                          })}</div>
+                          {!comparable && <p role="status">{copy(canDefer
+                            ? 'These lines have different details. You can keep this line at its own quantity and cost and set the other line aside. Receive the other line separately if it also arrived.'
+                            : 'These lines have conflicting details. Verify the product, unit, cost and receiving location. If the differences are correct, leave these lines for manual receiving.')}</p>}
+                          {correctionError ? <p role="alert">{copy('Your last edit is still on this screen. Retry saving it before resolving these rows.')}</p>
+                            : draft.conflict ? <p role="alert">{copy('The account draft changed. Check the latest saved review before resolving these rows. Your device edits are kept.')}</p>
+                              : locked ? <p role="status">{copy('Wait while Track Kasuwa checks the saved review.')}</p>
+                                : duplicateQueued ? <p role="status">{copy('Your choice will be applied after the earlier edits are saved.')}</p>
+                                  : savingCorrections ? <p role="status">{copy('Saving earlier edits. You can choose how to resolve these rows now.')}</p> : null}
+                          {resolutionNotice && <p role="status">{resolutionNotice}</p>}
+                          <div className={styles.controls}>
+                            {correctionError && <Button variant="outline" disabled={loading || busy || savingCorrections || !!draft.pendingApproval} onClick={saveCorrections}>{copy('Retry saving corrections')}</Button>}
+                            {draft.conflict && !correctionError && <Button variant="outline" disabled={!isOnline || busy || savingCorrections} onClick={() => check()}>{copy('Check latest saved review')}</Button>}
+                            {canExclude && <Button variant="outline" disabled={duplicateActionsLocked} onClick={() => resolveDuplicate(row, index, related, 'excluded_duplicate')}>{copy('Keep this row and set aside the other')}</Button>}
+                            {canCombine && <Button disabled={duplicateActionsLocked} onClick={() => resolveDuplicate(row, index, related, 'combined_duplicate')}>{copy('Combine confirmed quantities')}</Button>}
+                            {canDefer && <Button variant="outline" disabled={duplicateActionsLocked} onClick={() => resolveDuplicate(row, index, related, 'deferred_duplicate')}>
+                              {copy('Keep')} {sourceReference(index)}, {copy('set aside')} {sourceReference(relatedIndex)}
+                            </Button>}
+                          </div>
+                        </DialogContent>
+                      </Dialog>}
                       {draft && visible && <Dialog>
                         <DialogTrigger asChild><Button variant="ghost"><FileText aria-hidden="true" />{copy('View source')}</Button></DialogTrigger>
                         <DialogContent className={styles.sourceDialog}>
@@ -751,15 +1005,7 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
                   </article>;
                 })}
               </div>
-              {rows.some(row => row.state === 'draft') && <div className={styles.reviewActions}>
-                <label className={styles.physical}><input type="checkbox" disabled={locked || correctionError} checked={physicalReceived} onChange={event => setPhysicalReceived(event.target.checked)} />
-                  <span><strong>{copy('I checked that these goods have arrived')}</strong><small>{copy('Only receive stock physically delivered to the selected warehouses.')}</small></span>
-                </label>
-                <div className={styles.reviewAction}>
-                  <div><strong>{selected.length} {copy(selected.length === 1 ? 'item selected' : 'items selected')}</strong><span>{money(selectionTotal)} {copy('receipt cost')}</span></div>
-                  <Button disabled={onlineActionsLocked || selected.length === 0 || !physicalReceived} onClick={prepare}>{copy('Review exact stock changes')}<ArrowRight aria-hidden="true" /></Button>
-                </div>
-              </div>}
+              {!bulk && reviewActions}
             </div>
             {draft && <aside className={styles.sourcePane}>
               <h2>{copy('Check against the source')}</h2>
@@ -781,9 +1027,12 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
         <dl className={styles.destination}>
           <div><dt>{copy('Receive into')}</dt><dd>{Array.from(new Set(selection.groups.map(group => group.warehouse_name))).join(', ')}</dd></div>
           <div><dt>{copy('Source')}</dt><dd>{sourceLabel}</dd></div>
+          {selection.delivery_reference && <div><dt>{copy('Delivery reference')}</dt><dd>{selection.delivery_reference}</dd></div>}
+          {selection.distinct_delivery && <div><dt>{copy('Repeated source file')}</dt><dd>{copy('Confirmed as a different delivery')}</dd></div>}
         </dl>
+        <ReviewPages label="Approval pages" page={approvalPage} length={selection.groups.length} onPage={setApprovalPage} />
         <div className={styles.effects}>
-          {selection.groups.map(group => <article key={group.operation_id} className={styles.effect}>
+          {selection.groups.slice(approvalPage * pageSize, (approvalPage + 1) * pageSize).map(group => <article key={group.operation_id} className={styles.effect}>
             <div><h3>{group.product_name}</h3><p>{group.warehouse_name}</p></div>
             <div className={styles.effectStock}><span>{copy('Stock at this warehouse')}</span>
               <strong>{group.stock_before} → {group.stock_after} <small>{copy(group.stock_unit)}</small></strong></div>
@@ -796,11 +1045,12 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
               ? `${copy('Create product and receive stock together')}. ${copy('Selling price per unit')}: ${money(group.selling_price_minor || '0')}.`
               : copy('Existing product; selling price unchanged.')}
               {group.cost_kind === 'free' && <> {copy('Buying cost explicitly confirmed as zero.')}</>}</p>
+            {!!resolvedByTarget.get(group.row_index)?.length && <p className={styles.effectNote}>{copy('Source rows')}: {sourceReference(group.row_index)} · {resolvedByTarget.get(group.row_index)?.map(index => `${sourceReference(index)} (${copy(rows[index].resolution?.kind === 'combined_duplicate' ? 'combined' : rows[index].resolution?.kind === 'deferred_duplicate' ? 'manual receiving' : 'set aside')})`).join(', ')}</p>}
           </article>)}
         </div>
         <div className={styles.approvalTotal}><span>{copy('Total receipt cost')}</span>
           <strong>{money(selection.groups.reduce((sum, group) => sum + BigInt(group.quantity) * BigInt(group.unit_cost_minor), BigInt(0)))}</strong></div>
-        <div className={styles.notice}><Check aria-hidden="true" /><div><strong>{copy('You are approving only the items above.')}</strong>
+        <div className={styles.notice}><Check aria-hidden="true" /><div><strong>{copy(selection.groups.length > pageSize ? 'You are approving all selected items across these pages.' : 'You are approving only the items above.')}</strong>
           <p>{copy('Unselected items stay in the draft. Changed business records may require another review.')}</p></div></div>
         <div className={styles.approvalActions}>
           <Button variant="outline" disabled={actionsLocked} onClick={() => setReviewing(false)}>{copy('Back to check items')}</Button>
@@ -826,10 +1076,17 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
           <div><dt>{copy('awaiting status')}</dt><dd>{pendingCount}</dd></div>
           <div><dt>{copy('remaining in draft')}</dt><dd>{remainingCount}</dd></div>
         </dl>
-        <ul className={styles.resultLines}>{rows.map((row, index) => {
+        {(pendingCount > 0 || draft?.pendingApproval) && <div className={styles.controls}>
+          <Button disabled={busy || savingCorrections || correctionError || !isOnline} onClick={() => check()}>
+            <Clock3 aria-hidden="true" />{copy(draft?.pendingApproval ? 'Check approval status' : 'Check original operation')}
+          </Button>
+        </div>}
+        <ReviewPages label="Receipt result pages" page={resultPage} length={resultLines.length} onPage={setResultPage} />
+        <ul className={styles.resultLines}>{resultLines.slice(resultPage * pageSize, (resultPage + 1) * pageSize).map(({ row, index }) => {
           const pending = awaitingResult(row, index);
           const name = row.mode === 'new' ? row.newName || row.source : products.find(item => item.id === row.productId)?.name || row.source;
-          const stateLabel = row.state === 'saved' ? 'Stock saved'
+          const stateLabel = row.resolution ? resolutionLabels[row.resolution.kind]
+            : row.state === 'saved' ? 'Stock saved'
             : pendingApprovalRows.has(index) ? 'Approval confirmation pending'
             : row.state === 'confirmation_pending' ? 'Receipt confirmation pending'
             : row.state === 'queued' ? 'Queued for upload — not yet confirmed' : 'Not received';
@@ -859,10 +1116,7 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
           </li>;
         })}</ul>
         <div className={styles.resultActions}>
-          {(pendingCount > 0 || draft?.pendingApproval) && <Button disabled={busy || savingCorrections || correctionError || !isOnline} onClick={() => check()}>
-            <Clock3 aria-hidden="true" />{copy(draft?.pendingApproval ? 'Check approval status' : 'Check original operation')}
-          </Button>}
-          {remainingCount > 0 && !draft?.pendingApproval && <Button variant={pendingCount ? 'outline' : 'default'} disabled={navigationLocked} onClick={() => { setFilter('all'); setEditingRemaining(true); }}>
+          {remainingCount > 0 && !draft?.pendingApproval && <Button variant={pendingCount ? 'outline' : 'default'} disabled={navigationLocked} onClick={() => { setFilter(null); setPage(0); setEditingRemaining(true); }}>
             {copy('Review remaining items')}<ArrowRight aria-hidden="true" />
           </Button>}
           {onBackToOverview && <Button variant={pendingCount || remainingCount || draft?.pendingApproval ? 'outline' : 'default'} disabled={navigationLocked} onClick={navigateBack}>{copy('Back to overview')}</Button>}
