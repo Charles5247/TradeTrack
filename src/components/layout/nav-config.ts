@@ -20,6 +20,7 @@ import {
   Search,
   FileInput,
   Calculator,
+  Wallet,
   Download,
 } from "lucide-react";
 import type { UserRole } from "@/types";
@@ -147,6 +148,7 @@ export const NAV_GROUPS_BO: NavGroup[] = [
         roles: ["business_owner", "admin"],
       },
       { navKey: "accounting", label: "Accounting", href: "/accounting", icon: Calculator, roles: ["business_owner", "admin"] },
+      { navKey: "expenses", label: "Shop expenses", href: "/accounting#expenses", icon: Wallet, roles: ["business_owner", "admin"] },
       {
         navKey: "audit",
         href: "/audit",

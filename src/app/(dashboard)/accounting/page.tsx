@@ -74,7 +74,7 @@ function Accounting() {
     <p className="tt-muted text-sm"><TranslatedText text={"Review sales, reconcile payments, and sign off cash-up periods."} /></p>
     <div className="flex flex-wrap gap-3"><Button asChild variant="outline"><Link href="/audit"><TranslatedText text={"Audit trail and exports"} /></Link></Button>
     <Button asChild variant="outline"><Link href="/imports"><TranslatedText text={"Import business data"} /></Link></Button></div>
-    <details className="rounded-[var(--radius-lg)] border border-border bg-card p-4 sm:p-6"><summary className="min-h-11 cursor-pointer py-2 font-semibold"><TranslatedText text="Record shop expense" /></summary>
+    <details id="expenses" open className="rounded-[var(--radius-lg)] border border-border bg-card p-4 sm:p-6"><summary className="min-h-11 cursor-pointer py-2 font-semibold"><TranslatedText text="Record shop expense" /></summary>
       <p className="tt-muted mb-4 text-sm">Record delivery, unloading and other shop spending. A cash expense reduces cash in the drawer while sales revenue stays the same. Internet is required to save.</p>
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="space-y-1 text-sm">Amount (₦)<Input type="number" min="0.01" step="0.01" value={expenseAmount} onChange={e => setExpenseAmount(e.target.value)} /></label>
