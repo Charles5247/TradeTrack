@@ -17,7 +17,9 @@ const ALL_ROWS = [
   { id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890", name: "Basic", price: 5000, is_active: false, is_popular: false },
   { id: "b2c3d4e5-f6a7-8901-bcde-f12345678901", name: "Standard", price: 10000, is_active: false, is_popular: false },
   { id: "b1000000-0000-0000-0000-000000000001", name: "Free", price: 0, is_active: true, is_popular: false },
-  { id: "b2000000-0000-0000-0000-000000000002", name: "Starter", price: 5000, is_active: true, is_popular: false },
+  { id: "b6000000-0000-0000-0000-000000000006", name: "Micro", price: 1500, is_active: true, is_popular: false },
+  { id: "b7000000-0000-0000-0000-000000000007", name: "Small", price: 3000, is_active: true, is_popular: false },
+  { id: "b2000000-0000-0000-0000-000000000002", name: "Starter", price: 8500, is_active: true, is_popular: false },
   { id: "b3000000-0000-0000-0000-000000000003", name: "Growth", price: 15000, is_active: true, is_popular: true },
   { id: "b4000000-0000-0000-0000-000000000004", name: "Business", price: 30000, is_active: true, is_popular: false },
   { id: "b5000000-0000-0000-0000-000000000005", name: "Enterprise", price: 0, is_active: true, is_popular: false },
@@ -50,15 +52,17 @@ function fakeSupabase(rows: typeof ALL_ROWS) {
 }
 
 describe("getActiveSubscriptionPlans", () => {
-  it("returns EXACTLY 5 active plans with the current 5-tier names/prices, matching migration 010's own verification query", async () => {
+  it("returns the seven current active plans in price order", async () => {
     const supabase = fakeSupabase(ALL_ROWS);
     const plans = await getActiveSubscriptionPlans(supabase as never);
 
     expect(plans).not.toBeNull();
-    expect(plans).toHaveLength(5);
+    expect(plans).toHaveLength(7);
     expect(plans!.map((p) => p.name)).toEqual([
       "Free",
       "Enterprise",
+      "Micro",
+      "Small",
       "Starter",
       "Growth",
       "Business",
@@ -92,14 +96,14 @@ describe("getActiveSubscriptionPlans", () => {
 });
 
 describe("getAllSubscriptionPlansForCatalogManagement", () => {
-  it("returns ALL 11 rows (active and inactive) for platform_owner catalog management, unfiltered", async () => {
+  it("returns ALL 13 rows (active and inactive) for platform_owner catalog management, unfiltered", async () => {
     const supabase = fakeSupabase(ALL_ROWS);
     const plans = await getAllSubscriptionPlansForCatalogManagement(
       supabase as never,
     );
 
     expect(plans).not.toBeNull();
-    expect(plans).toHaveLength(11);
+    expect(plans).toHaveLength(13);
     // Legacy/inactive rows ARE expected to be visible here — this is the
     // platform_owner-only catalog-management view, by design.
     expect(plans!.some((p) => p.name === "Basic")).toBe(true);

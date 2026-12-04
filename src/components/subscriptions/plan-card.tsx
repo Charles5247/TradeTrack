@@ -68,9 +68,8 @@ export interface Plan {
 }
 
 // ── Fallback plans if DB unavailable ────────────────────────
-// Mirrors migration 010's 5-tier ladder (Free → Starter → Growth
-// [Most Popular] → Business → Enterprise). Kept in sync manually since
-// this is only a client-side fallback for when the DB is unreachable.
+// Last-resort display catalog. Real checkout always reads the live plan
+// price from Supabase; keep these rows aligned with forward catalog changes.
 export const FALLBACK_PLANS: Plan[] = [
   {
     id: "free",
@@ -85,13 +84,37 @@ export const FALLBACK_PLANS: Plan[] = [
     is_active: true,
   },
   {
-    id: "starter",
-    name: "Starter",
-    price: 5000,
+    id: "micro",
+    name: "Micro",
+    price: 1500,
+    currency: "NGN",
+    billing_cycle: "monthly",
+    max_cashiers: 2,
+    max_products: 200,
+    max_warehouses: 1,
+    features: ["pos", "inventory", "basic_reports", "receipt_printing", "daily_summaries"],
+    is_active: true,
+  },
+  {
+    id: "small",
+    name: "Small",
+    price: 3000,
     currency: "NGN",
     billing_cycle: "monthly",
     max_cashiers: 2,
     max_products: 300,
+    max_warehouses: 1,
+    features: ["pos", "inventory", "basic_reports", "receipt_printing", "daily_summaries"],
+    is_active: true,
+  },
+  {
+    id: "starter",
+    name: "Starter",
+    price: 8500,
+    currency: "NGN",
+    billing_cycle: "monthly",
+    max_cashiers: 2,
+    max_products: 500,
     max_warehouses: 1,
     features: ["pos", "inventory", "basic_reports", "receipt_printing", "daily_summaries"],
     is_active: true,
@@ -160,6 +183,8 @@ export const FEATURE_LABELS: Record<string, string> = {
  *  in the tier immediately before it. */
 export const PLAN_TIER_ORDER = [
   "Free",
+  "Micro",
+  "Small",
   "Starter",
   "Growth",
   "Business",
@@ -170,6 +195,8 @@ export const PLAN_TIER_ORDER = [
  *  pattern of a short positioning line under the plan name. */
 export const PLAN_TAGLINES: Record<string, string> = {
   Free: "Best for getting started",
+  Micro: "For shops with up to 200 products",
+  Small: "For shops with up to 300 products",
   Starter: "Best for a single shop finding its rhythm",
   Growth: "Best for multi-cashier shops that need real oversight",
   Business: "Best for growing operations with multiple staff roles",
@@ -181,6 +208,8 @@ export const PLAN_TAGLINES: Record<string, string> = {
  *  design system rather than introducing new brand colors). */
 export const PLAN_ICONS: Record<string, typeof Zap> = {
   Free: Sparkles,
+  Micro: Zap,
+  Small: Zap,
   Starter: Zap,
   Growth: TrendingUp,
   Business: Building2,
@@ -219,8 +248,8 @@ export function getExclusiveFeatures(plan: Plan, allPlans: Plan[]): string[] {
 
 /** Annual price + savings for a monthly-priced plan, using an exact
  *  20%-off-annual formula (monthly × 12 × 0.8). Matches migration 010's
- *  documented numbers exactly (e.g. Starter ₦5,000 → ₦48,000/yr, save
- *  ₦12,000). Enterprise (custom quote) and Free (₦0) plans return zeros;
+ *  documented numbers exactly (e.g. Starter ₦8,500 → ₦81,600/yr, save
+ *  ₦20,400). Enterprise (custom quote) and Free (₦0) plans return zeros;
  *  callers should not render a savings line for those. */
 export function computeYearlyPricing(monthlyPrice: number): {
   yearlyPrice: number;

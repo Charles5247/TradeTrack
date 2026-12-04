@@ -20,7 +20,9 @@ false`), never deleted, so organizations still subscribed to one of
 | Plan                       | Price (Monthly) | Price (Yearly)          | Cashiers  | Products  | Locations | "Best for..."                                |
 | -------------------------- | --------------- | ----------------------- | --------- | --------- | --------- | -------------------------------------------- |
 | **Free**                   | ₦0              | —                       | 1         | 50        | 1         | Getting started                              |
-| **Starter**                | ₦5,000          | ₦48,000 (save ₦12,000)  | 2         | 300       | 1         | A single shop finding its rhythm             |
+| **Micro**                  | ₦1,500          | ₦14,400                | 2         | 200       | 1         | Shops with up to 200 products                |
+| **Small**                  | ₦3,000          | ₦28,800                | 2         | 300       | 1         | Shops with up to 300 products                |
+| **Starter**                | ₦8,500          | ₦81,600                | 2         | 500       | 1         | A single shop finding its rhythm             |
 | **Growth** ⭐ Most Popular | ₦15,000         | ₦144,000 (save ₦36,000) | 5         | 1,500     | 3         | Multi-cashier shops that need real oversight |
 | **Business**               | ₦30,000         | ₦288,000 (save ₦72,000) | 12        | 5,000     | 8         | Growing operations with multiple staff roles |
 | **Enterprise**             | Talk to Sales   | Talk to Sales           | Unlimited | Unlimited | Unlimited | Custom multi-branch operations               |
@@ -38,7 +40,9 @@ Each tier includes everything in the tier below it, plus:
 | Plan           | Newly unlocked features                                                                     |
 | -------------- | ------------------------------------------------------------------------------------------- |
 | **Free**       | `pos`, `inventory`, `basic_reports`                                                         |
-| **Starter**    | + `receipt_printing`, `daily_summaries`                                                     |
+| **Micro**      | + `receipt_printing`, `daily_summaries`; 200-product limit                                  |
+| **Small**      | Same tools as Micro, with a 300-product limit                                               |
+| **Starter**    | Same tools as Small, with a 500-product limit                                               |
 | **Growth**     | + `advanced_reports`, `warehouses`, `vendors`, `barcode_label_printing`, `low_stock_alerts` |
 | **Business**   | + `purchase_orders`, `custom_role_permissions`, `priority_support`                          |
 | **Enterprise** | + `api_access`, `webhooks`, `dedicated_account_manager`                                     |

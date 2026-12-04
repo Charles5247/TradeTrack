@@ -32,7 +32,7 @@ const STARTER_PLAN: PlanLike = {
   id: "b2000000-0000-0000-0000-000000000002",
   name: "Starter",
   max_cashiers: 2,
-  max_products: 300,
+  max_products: 500,
   max_warehouses: 1,
   features: [
     "pos",
@@ -155,10 +155,11 @@ describe("canAddProduct / legacy zero-price product-count enforcement", () => {
     expect(canAddProduct(50, FREE_PLAN)).toBe(false);
   });
 
-  it("allows well beyond 50 products on the Starter plan (max_products: 300)", () => {
+  it("allows products through the Starter limit of 500", () => {
     expect(canAddProduct(50, STARTER_PLAN)).toBe(true);
     expect(canAddProduct(299, STARTER_PLAN)).toBe(true);
-    expect(canAddProduct(300, STARTER_PLAN)).toBe(false);
+    expect(canAddProduct(499, STARTER_PLAN)).toBe(true);
+    expect(canAddProduct(500, STARTER_PLAN)).toBe(false);
   });
 
   it("never blocks on the Enterprise plan (max_products: -1 = unlimited)", () => {

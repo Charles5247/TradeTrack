@@ -32,7 +32,7 @@ export async function POST(request: NextRequest) {
     if (!body || typeof body.planId !== 'string' || !Object.hasOwn(BILLING_MONTHS, body.billingCycle || '')) return NextResponse.json({ error: 'Choose a plan and billing period' }, { status: 400 });
     const mobile = nigerianPaymentPhone(typeof body.mobile === 'string' ? body.mobile : profile.phone || '');
     if (!mobile) return NextResponse.json({ error: 'Enter a valid Nigerian phone number for payment' }, { status: 400 });
-    const { data: plan, error: planError } = await admin.from('subscription_plans').select('id,name,price,currency,billing_cycle,is_active').eq('id', body.planId).single();
+    const { data: plan, error: planError } = await admin.from('subscription_plans').select('id,name,price,currency,billing_cycle,is_active,max_products').eq('id', body.planId).single();
     const { data: privateOffer, error: offerError } = await admin.from('private_subscription_offers')
       .select('plan_id,monthly_price').eq('organization_id', profile.organization_id).eq('plan_id', body.planId).eq('is_active', true).maybeSingle();
     if (offerError && !['PGRST205', '42P01'].includes(offerError.code))
@@ -41,6 +41,15 @@ export async function POST(request: NextRequest) {
     if (planError || !plan || plan.billing_cycle !== 'monthly' || plan.currency !== 'NGN'
       || (privateOffer ? !Number.isFinite(privatePrice) || privatePrice! <= 0 : !plan.is_active || Number(plan.price) <= 0 || /trial|enterprise|free/i.test(plan.name)))
       return NextResponse.json({ error: 'This plan is not available for checkout' }, { status: 400 });
+    if (typeof plan.max_products === 'number' && plan.max_products >= 0) {
+      const { count, error: countError } = await admin.from('products')
+        .select('id', { count: 'exact', head: true })
+        .eq('organization_id', profile.organization_id);
+      if (countError || count === null)
+        return NextResponse.json({ error: 'Unable to check your product count. Please retry.' }, { status: 503 });
+      if (count > plan.max_products)
+        return NextResponse.json({ error: `This plan supports up to ${plan.max_products} products. Choose a larger plan for your current ${count} products.` }, { status: 422 });
+    }
     const config = getZainpayConfig();
     const zainbox = config.defaultZainbox || config.zainboxCode;
     if (!config.publicKey || !zainbox || !process.env.NEXT_PUBLIC_APP_URL) return NextResponse.json({ error: 'Payment gateway is not configured' }, { status: 503 });
