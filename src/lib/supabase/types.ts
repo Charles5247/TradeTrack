@@ -13,6 +13,12 @@ type NoRel = { Relationships: [] };
 export type Database = {
   public: {
     Tables: {
+      merchant_optional_feature_usage: {
+        Row: { organization_id: string; feature_key: 'warehouseMemos' | 'warehouses' | 'transfers'; last_used_at: string; keep_visible: boolean };
+        Insert: { organization_id: string; feature_key: 'warehouseMemos' | 'warehouses' | 'transfers'; last_used_at?: string; keep_visible?: boolean };
+        Update: { last_used_at?: string; keep_visible?: boolean };
+        Relationships: [];
+      };
       business_expenses: {
         Row: { id: string; organization_id: string; recorded_by: string; incurred_at: string; amount: number; payment_source: 'cash' | 'transfer' | 'pos_terminal'; category: 'transport' | 'loading' | 'supplies' | 'utilities' | 'rent' | 'wages' | 'other'; description: string; created_at: string };
         Insert: { id: string; organization_id: string; recorded_by: string; amount: number; payment_source: 'cash' | 'transfer' | 'pos_terminal'; category: 'transport' | 'loading' | 'supplies' | 'utilities' | 'rent' | 'wages' | 'other'; description: string; incurred_at?: string };
@@ -1088,6 +1094,7 @@ export type Database = {
       [_ in never]: never;
     };
     Functions: {
+      restore_optional_menu_tools: { Args: Record<string, never>; Returns: void };
       verify_business_subscription: { Args: Record<string, never>; Returns: { organization_id: string; active: boolean; server_time: string; plan_id: string | null; trial_ends_at: string | null; valid_until: string | null } };
       reserve_ai_job: { Args: { job_kind: string }; Returns: string };
       finish_ai_job: { Args: { job: string; output: unknown; failed: boolean }; Returns: undefined };

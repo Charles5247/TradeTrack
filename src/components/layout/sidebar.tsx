@@ -21,6 +21,8 @@ import { getNavGroupsForRole } from "@/components/layout/nav-config";
 import { isPosRoute } from "@/lib/utils/route-mode";
 import type { UserRole } from "@/types";
 import { useAndroidUpdate } from '@/lib/downloads/use-android-update';
+import { createClient } from '@/lib/supabase/client';
+import { OPTIONAL_FEATURES, featureForPath, isFeatureHidden, type FeatureUsage } from '@/lib/navigation/optional-features';
 
 /**
  * Rebuilt per README §6.3 / design_files/shell.jsx's `Sidebar` +
@@ -57,6 +59,7 @@ export function Sidebar() {
   const { available: androidUpdateAvailable } = useAndroidUpdate();
 
   const [isMobile, setIsMobile] = useState(false);
+  const [trackedFeatures, setTrackedFeatures] = useState<{ orgId: string; rows: FeatureUsage[] } | null>(null);
   const forceCollapsed = isPosRoute(pathname ?? "");
 
   useEffect(() => {
@@ -69,6 +72,53 @@ export function Sidebar() {
     media.addEventListener("change", updateViewport);
     return () => media.removeEventListener("change", updateViewport);
   }, [setMobileSidebarOpen]);
+
+  useEffect(() => {
+    const orgId = organization?.id;
+    if (!orgId || user?.role === 'platform_owner') return;
+    let cancelled = false;
+    const pendingKey = `trackasuwa:optional-feature-use:${orgId}`;
+    const activeFeature = featureForPath(pathname);
+    const rememberUse = () => {
+      if (!activeFeature) return;
+      try {
+        const pending = JSON.parse(localStorage.getItem(pendingKey) || '[]');
+        const keys = Array.isArray(pending) ? pending.filter((key): key is string => typeof key === 'string') : [];
+        localStorage.setItem(pendingKey, JSON.stringify([...new Set([...keys, activeFeature])]));
+      } catch { /* Keep every tool visible if device storage is unavailable. */ }
+    };
+    const refresh = async () => {
+      if (!navigator.onLine) { rememberUse(); if (!cancelled) setTrackedFeatures({ orgId, rows: [] }); return; }
+      const db = createClient();
+      const { data: existing, error: readError } = await db.from('merchant_optional_feature_usage')
+        .select('feature_key,last_used_at,keep_visible').eq('organization_id', orgId);
+      if (readError || cancelled) { if (!cancelled) setTrackedFeatures({ orgId, rows: [] }); return; }
+      const missing = OPTIONAL_FEATURES.filter(key => !existing?.some(row => row.feature_key === key));
+      if (missing.length) {
+        const { error } = await db.from('merchant_optional_feature_usage').upsert(
+          missing.map(feature_key => ({ organization_id: orgId, feature_key })),
+          { onConflict: 'organization_id,feature_key', ignoreDuplicates: true },
+        );
+        if (error) { if (!cancelled) setTrackedFeatures({ orgId, rows: [] }); return; }
+      }
+      let pending: string[] = [];
+      try { const stored = JSON.parse(localStorage.getItem(pendingKey) || '[]'); if (Array.isArray(stored)) pending = stored; } catch { /* Ignore malformed device data. */ }
+      const touched = OPTIONAL_FEATURES.filter(key => key === activeFeature || pending.includes(key));
+      for (const feature_key of touched) {
+        const { error } = await db.from('merchant_optional_feature_usage').update({ last_used_at: new Date().toISOString() })
+          .eq('organization_id', orgId).eq('feature_key', feature_key);
+        if (error) { if (!cancelled) setTrackedFeatures({ orgId, rows: [] }); return; }
+      }
+      if (touched.length) try { localStorage.removeItem(pendingKey); } catch { /* Storage may be disabled. */ }
+      const { data, error } = await db.from('merchant_optional_feature_usage')
+        .select('feature_key,last_used_at,keep_visible').eq('organization_id', orgId);
+      if (!cancelled) setTrackedFeatures({ orgId, rows: error ? [] : data ?? [] });
+    };
+    void refresh();
+    window.addEventListener('online', refresh);
+    window.addEventListener('trackasuwa:feature-usage', refresh);
+    return () => { cancelled = true; window.removeEventListener('online', refresh); window.removeEventListener('trackasuwa:feature-usage', refresh); };
+  }, [organization?.id, pathname, user?.role]);
 
   const sidebarOpen = isMobile
     ? mobileSidebarOpen
@@ -83,9 +133,14 @@ export function Sidebar() {
     : organization?.name ?? t.app.name;
 
   const simpleMenu = organization?.settings?.simple_navigation === true && user?.role !== 'platform_owner';
+  const featureUsage = trackedFeatures && trackedFeatures.orgId === organization?.id ? trackedFeatures.rows : [];
   const groups = getNavGroupsForRole(user?.role as UserRole | undefined, industry).map(group => ({
     ...group,
-    items: simpleMenu ? group.items.filter(item => !['warehouseMemos', 'warehouses', 'transfers'].includes(item.navKey)) : group.items,
+    items: group.items.filter(item => {
+      if (simpleMenu && OPTIONAL_FEATURES.some(key => key === item.navKey)) return false;
+      const usage = featureUsage.find(row => row.feature_key === item.navKey);
+      return !isFeatureHidden(usage);
+    }),
   }));
   const WorkspaceIcon = user?.role === "platform_owner" ? Shield : Store;
 
