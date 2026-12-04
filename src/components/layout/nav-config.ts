@@ -63,6 +63,18 @@ export interface NavGroup {
   items: NavItem[];
 }
 
+const MOBILE_QUICK_KEYS = new Set(['dashboard', 'pos', 'products', 'expenses']);
+
+export function getMobileNavGroups(groups: NavGroup[], role: UserRole | undefined): NavGroup[] {
+  if (role === 'platform_owner') return groups;
+  const quickItems = groups.flatMap(group => group.items.filter(item => MOBILE_QUICK_KEYS.has(item.navKey)));
+  return [
+    ...(quickItems.length ? [{ title: 'Quick access', items: quickItems }] : []),
+    ...groups.map(group => ({ ...group, items: group.items.filter(item => !MOBILE_QUICK_KEYS.has(item.navKey)) }))
+      .filter(group => group.items.length > 0),
+  ];
+}
+
 export const NAV_GROUPS_BO: NavGroup[] = [
   {
     title: "Operate",
