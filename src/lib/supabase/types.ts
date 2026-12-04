@@ -13,6 +13,18 @@ type NoRel = { Relationships: [] };
 export type Database = {
   public: {
     Tables: {
+      business_expenses: {
+        Row: { id: string; organization_id: string; recorded_by: string; incurred_at: string; amount: number; payment_source: 'cash' | 'transfer' | 'pos_terminal'; category: 'transport' | 'loading' | 'supplies' | 'utilities' | 'rent' | 'wages' | 'other'; description: string; created_at: string };
+        Insert: { id: string; organization_id: string; recorded_by: string; amount: number; payment_source: 'cash' | 'transfer' | 'pos_terminal'; category: 'transport' | 'loading' | 'supplies' | 'utilities' | 'rent' | 'wages' | 'other'; description: string; incurred_at?: string };
+        Update: Record<string, never>;
+        Relationships: [];
+      };
+      business_expense_voids: {
+        Row: { id: string; organization_id: string; expense_id: string; voided_by: string; reason: string; created_at: string };
+        Insert: { organization_id: string; expense_id: string; voided_by: string; reason: string };
+        Update: Record<string, never>;
+        Relationships: [];
+      };
       ai_jobs: {
         Row: { id: string; organization_id: string; user_id: string; kind: 'inventory' | 'insights'; result: unknown; status: 'pending' | 'ready' | 'failed'; approved_at: string | null; import_batch_id: string | null; created_at: string };
         Insert: Record<string, never>; Update: Record<string, never>; Relationships: [];
@@ -537,6 +549,7 @@ export type Database = {
           amount_paid: number;
           change_amount: number;
           payment_method: PaymentMethod;
+          payment_breakdown: { cash?: number; transfer?: number; pos_terminal?: number } | null;
           payment_status: "paid" | "partial" | "unpaid";
           status: "completed" | "pending" | "cancelled" | "refunded";
           notes: string | null;
@@ -567,6 +580,7 @@ export type Database = {
           amount_paid: number;
           change_amount?: number;
           payment_method: PaymentMethod;
+          payment_breakdown?: { cash?: number; transfer?: number; pos_terminal?: number } | null;
           payment_status?: "paid" | "partial" | "unpaid";
           status?: "completed" | "pending" | "cancelled" | "refunded";
           notes?: string | null;

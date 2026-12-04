@@ -44,6 +44,11 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const { business_name, full_name, email, password, phone, plan_id } =
       body as Record<string, string | null | undefined>;
+    const country = typeof body.country === 'string' ? body.country.trim() : 'Nigeria';
+    const state = typeof body.state === 'string' ? body.state.trim().replace(/\s+state$/i, '') : '';
+    if (country.length < 2 || country.length > 80 || state.length > 80) {
+      return NextResponse.json({ error: 'Enter a valid business country and state' }, { status: 400 });
+    }
     // Older clients omit industry; preserve their normal retail onboarding.
     const industry = body.industry ?? 'retail';
     if (!isIndustry(industry)) return NextResponse.json({error:'Choose a valid business industry.'}, {status:400});
@@ -150,7 +155,8 @@ export async function POST(request: NextRequest) {
           contact_name: full_name,
           contact_email: email,
           contact_phone: phone || null,
-          country: "Nigeria",
+          country,
+          state: state || null,
           business_type: industry,
           subscription_plan_id: TRIAL_PLAN_ID,
           status: "active",

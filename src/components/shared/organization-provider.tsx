@@ -25,6 +25,15 @@ export function OrganizationProvider({ children }: { children: React.ReactNode }
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    const updateSettings = (event: Event) => {
+      const detail = (event as CustomEvent<Record<string, unknown>>).detail;
+      setOrganization(current => current ? { ...current, settings: { ...current.settings, ...detail } } : current);
+    };
+    window.addEventListener('trackasuwa:organization-settings', updateSettings);
+    return () => window.removeEventListener('trackasuwa:organization-settings', updateSettings);
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
 
     async function loadOrganization() {

@@ -47,6 +47,7 @@ export interface Organization {
   email?: string;
   currency: string;
   timezone: string;
+  settings?: Record<string, unknown>;
   subscription_plan_id?: string;
   subscription_status: "active" | "expired" | "trial" | "suspended";
   subscription_expires_at?: string;

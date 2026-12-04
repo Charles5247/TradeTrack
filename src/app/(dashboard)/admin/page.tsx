@@ -155,6 +155,34 @@ export default function AdminPage() {
     },
     enabled: isOwnerOrAdmin,
   });
+  const { data: merchantLocations = [], error: locationsError } = useQuery({
+    queryKey: ['admin-merchant-locations', refreshKey],
+    queryFn: async () => {
+      const locations: Array<{ organization_id: string; state: string | null; country: string | null }> = [];
+      for (let offset = 0; ; offset += 1000) {
+        const { data, error } = await supabase.from('merchants').select('organization_id,state,country').order('organization_id').range(offset, offset + 999);
+        if (error) throw error;
+        locations.push(...(data || []));
+        if (!data || data.length < 1000) break;
+      }
+      return locations;
+    },
+    enabled: isOwnerOrAdmin,
+  });
+  const locationCounts = (() => {
+    const unique = new Map(merchantLocations.map(m => [m.organization_id, m]));
+    const counts = new Map<string, { location: string; count: number }>();
+    for (const merchant of unique.values()) {
+      const country = merchant.country?.trim() || 'Unknown country';
+      const state = merchant.state?.trim().replace(/\s+state$/i, '') || 'Unknown state';
+      const location = `${country} / ${state}`;
+      const key = location.toLocaleLowerCase();
+      const current = counts.get(key) || { location, count: 0 };
+      current.count += 1;
+      counts.set(key, current);
+    }
+    return [...counts.values()].sort((a, b) => b.count - a.count || a.location.localeCompare(b.location));
+  })();
 
   // ── Subscriptions / revenue query ─────────────────────────────────────────
   const { data: revenueData, isLoading: revenueLoading, error: revenueError } = useQuery({
@@ -389,7 +417,7 @@ export default function AdminPage() {
     );
   }
 
-  const loadError = merchantsError || countsError || revenueError || acquisitionError || auditError || attentionError || mrrError || healthError;
+  const loadError = merchantsError || locationsError || countsError || revenueError || acquisitionError || auditError || attentionError || mrrError || healthError;
   if (loadError) return <div className="space-y-6"><h1 className="tt-page-title"><TranslatedText text={"Platform overview"} /></h1><ErrorState title={copy("Could not load platform data")} body={loadError.message} onRetry={() => setRefreshKey(k => k + 1)} /></div>;
 
   return (
@@ -422,6 +450,8 @@ export default function AdminPage() {
         <StatCard label={copy("Latest month collected")} value={formatCurrency(latestCollections)} sub={revenueData?.slice(-1)[0]?.month ?? 'No paid invoices loaded'} icon={DollarSign} loading={revenueLoading} />
         <StatCard label={copy("Pending merchants")} value={pendingMerchants} sub="Awaiting review" icon={Clock} loading={countsLoading} />
       </div>
+      <Card><CardHeader><CardTitle>Merchants by location</CardTitle><CardDescription>Merchant supplied business location, counted once per organization. Missing states are shown as Unknown.</CardDescription></CardHeader>
+        <CardContent><div className="max-h-64 overflow-auto"><Table><TableHeader><TableRow><TableHead>Country / state</TableHead><TableHead className="text-right">Merchants</TableHead></TableRow></TableHeader><TableBody>{locationCounts.map(row => <TableRow key={row.location}><TableCell>{row.location}</TableCell><TableCell className="text-right">{row.count}</TableCell></TableRow>)}</TableBody></Table></div>{!locationCounts.length && <p className="tt-muted text-sm">No merchant locations recorded yet.</p>}</CardContent></Card>
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard label="Paid merchants" value={paidMerchants} sub="Current paid subscription" icon={DollarSign} loading={healthLoading} />
         <StatCard label="Trial merchants" value={trialMerchants} sub="Trial still running" icon={Clock} loading={healthLoading} />

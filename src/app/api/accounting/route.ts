@@ -1,5 +1,5 @@
 import { apiContext } from '@/lib/auth/api-context';
-import { dailySales, vendorMismatches } from '@/lib/accounting/reconciliation';
+import { dailyCashMovement, dailySales, lagosDay, vendorMismatches } from '@/lib/accounting/reconciliation';
 
 export async function GET(request: Request) {
   try {
@@ -13,12 +13,22 @@ export async function GET(request: Request) {
       }
     };
     const [sales, vendors, reversals, movements, closes] = await Promise.all(['sales', 'vendor_transactions', 'financial_reversals', 'inventory_movements', 'cash_up_closes'].map(table));
+    let expensesAvailable = true;
+    const expenses = await table('business_expenses').catch(error => {
+      if (error?.code === 'PGRST205' || error?.code === '42P01') { expensesAvailable = false; return []; }
+      throw error;
+    });
+    const expenseVoids = expensesAvailable ? await table('business_expense_voids') : [];
+    const voidedExpenseIds = new Set<string>(expenseVoids.map(row => row.expense_id));
     const reversed = new Set<string>(reversals.filter(r => r.kind !== 'vendor_payment_correction').map(r => r.sale_id));
     const corrected = new Set<string>(reversals.filter(r => r.kind === 'vendor_payment_correction').map(r => r.sale_id));
     const params = new URL(request.url).searchParams;
     const history = params.get('include_history') === 'true' ? (await table('historical_sales')).filter(s => s.status === 'active').map(s => ({ ...s, created_at: s.sold_at, payment_status: s.amount_paid >= s.total ? 'paid' : 'partial', discount: 0, change_amount: 0 })) : [];
-    const visible = [...sales, ...history].filter(s => (!params.get('from') || s.created_at >= params.get('from')!) && (!params.get('to') || s.created_at < `${params.get('to')}T23:59:59.999Z`));
-    return Response.json({ daily: dailySales(visible.map(s => corrected.has(s.id) ? { ...s, amount_paid: s.total, payment_status: 'paid' } : s), reversed), mismatches: vendorMismatches(vendors, sales, corrected),
+    const withinDates = (value: string) => (!params.get('from') || lagosDay(value) >= params.get('from')!) && (!params.get('to') || lagosDay(value) <= params.get('to')!);
+    const visible = [...sales, ...history].filter(s => withinDates(s.created_at));
+    const visibleExpenses = expenses.filter(e => withinDates(e.incurred_at));
+    const reportSales = visible.map(s => corrected.has(s.id) ? { ...s, amount_paid: s.total, payment_status: 'paid' } : s);
+    return Response.json({ expenses_available: expensesAvailable, daily: dailySales(reportSales, reversed), cash_movement: dailyCashMovement(reportSales, visibleExpenses.filter(e => !voidedExpenseIds.has(e.id)), reversed), expenses: visibleExpenses.map(e => ({ ...e, voided: voidedExpenseIds.has(e.id) })), mismatches: vendorMismatches(vendors, sales, corrected),
       exceptions: [...reversals, ...visible.filter(s => Number(s.discount) > 0), ...movements.filter(m => m.movement_type === 'adjustment')],
       movements: movements.filter(m => m.reference_type === 'inventory_ledger'), closes, sales: visible }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) { return Response.json({ error: error instanceof Error ? error.message : 'Accounting unavailable' }, { status: 403 }); }

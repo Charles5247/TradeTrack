@@ -204,6 +204,7 @@ async function completeSale(payload: {
   amount_paid: number;
   change_amount: number;
   payment_method: string;
+  payment_breakdown?: { cash: number; transfer: number; pos_terminal: number };
   notes?: string;
   receipt_url?: string;
   discount_authorized_by?: string;
@@ -261,6 +262,7 @@ function POSPageInner() {
   const [searchQuery, setSearchQuery] = useState("");
   const [categoryId, setCategoryId] = useState('all');
   const [amountPaid, setAmountPaid] = useState("");
+  const [splitAmounts, setSplitAmounts] = useState({ cash: '', transfer: '', pos_terminal: '' });
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
   const [saleType, setSaleType] = useState<'retail' | 'b2b' | 'b2c'>('retail');
@@ -386,6 +388,7 @@ function POSPageInner() {
       setMobileCartOpen(false);
       cart.clearCart();
       setAmountPaid("");
+      setSplitAmounts({ cash: '', transfer: '', pos_terminal: '' });
       setCustomerName("");
       setCustomerPhone("");
       setSaleType('retail');
@@ -464,7 +467,17 @@ function POSPageInner() {
     }
 
     const total = cart.getTotal();
-    const paid = parseFloat(amountPaid) || 0;
+    const splitValues = Object.values(splitAmounts);
+    if (cart.payment_method === 'split' && splitValues.some(value => value !== '' && !/^\d+(\.\d{1,2})?$/.test(value))) {
+      toast.error('Enter valid amounts with no more than two decimal places for each payment method'); return;
+    }
+    const breakdown = cart.payment_method === 'split' ? {
+      cash: Number(splitAmounts.cash || 0), transfer: Number(splitAmounts.transfer || 0), pos_terminal: Number(splitAmounts.pos_terminal || 0),
+    } : undefined;
+    const paid = breakdown ? Math.round((breakdown.cash + breakdown.transfer + breakdown.pos_terminal) * 100) / 100 : parseFloat(amountPaid) || 0;
+    if (breakdown && Math.round(paid * 100) !== Math.round(total * 100)) {
+      toast.error('Split payment amounts must add up to the sale total'); return;
+    }
 
     if (cart.payment_method !== "partial" && paid < total) {
       toast.error(t.pos.amount_less_than_total);
@@ -534,6 +547,7 @@ function POSPageInner() {
       amount_paid: paid,
       change_amount: Math.max(0, paid - total),
       payment_method: cart.payment_method,
+      payment_breakdown: breakdown,
       notes: notes || undefined,
       receipt_url: paymentReceiptUrl || undefined,
       ...discountAuthorization,
@@ -576,7 +590,9 @@ function POSPageInner() {
   const discountAmount = isHydrated ? cart.getDiscountAmount() : 0;
   const taxAmount = isHydrated ? cart.getTaxAmount() : 0;
   const total = isHydrated ? cart.getTotal() : 0;
-  const paid = isHydrated ? parseFloat(amountPaid) || 0 : 0;
+  const paid = isHydrated ? (cart.payment_method === 'split'
+    ? Object.values(splitAmounts).reduce((sum, value) => sum + (Number(value) || 0), 0)
+    : parseFloat(amountPaid) || 0) : 0;
   const change = isHydrated ? Math.max(0, paid - total) : 0;
 
   const receiptData: ReceiptData | null =
@@ -756,6 +772,7 @@ function POSPageInner() {
                     </div>
                   </button>
                   {product.stock_unit !== 'pack' && (product.units_per_pack ?? 1) > 1 && <Button type="button" variant="outline" size="sm" className="mt-2 w-full" disabled={product.available_quantity < (product.units_per_pack ?? 1)} onClick={() => handleAddToCart(product, product.units_per_pack)}>Add 1 pack ({product.units_per_pack})</Button>}
+                  {product.stock_unit !== 'pack' && (product.units_per_pack ?? 1) >= 2 && (product.units_per_pack ?? 1) % 2 === 0 && <Button type="button" variant="outline" size="sm" className="mt-2 w-full" disabled={product.available_quantity < (product.units_per_pack ?? 1) / 2} onClick={() => handleAddToCart(product, (product.units_per_pack ?? 1) / 2)}>Add half pack ({(product.units_per_pack ?? 1) / 2})</Button>}
                   </div>
                 ),
               )}
@@ -860,6 +877,7 @@ function POSPageInner() {
                     <Plus className="h-3 w-3" strokeWidth={1.75} />
                   </Button>
                   {item.product.stock_unit !== 'pack' && (item.product.units_per_pack ?? 1) > 1 && <Button variant="outline" size="sm" onClick={() => handleAddToCart(item.product as Product & { available_quantity: number }, item.product.units_per_pack)}>+ Pack</Button>}
+                  {item.product.stock_unit !== 'pack' && (item.product.units_per_pack ?? 1) >= 2 && (item.product.units_per_pack ?? 1) % 2 === 0 && <Button variant="outline" size="sm" onClick={() => handleAddToCart(item.product as Product & { available_quantity: number }, (item.product.units_per_pack ?? 1) / 2)}>+ Half pack</Button>}
                   <Button
                     variant="ghost"
                     size="icon-sm"
@@ -1055,7 +1073,14 @@ function POSPageInner() {
           </div>
 
           {/* Amount Paid */}
-          <div className="space-y-1">
+          {cart.payment_method === 'split' ? <div className="space-y-2">
+            <p className="text-xs font-medium">How much did the customer pay by each method?</p>
+            {(['cash', 'transfer', 'pos_terminal'] as const).map(method => <label key={method} className="block space-y-1 text-xs">
+              {method === 'cash' ? 'Cash' : method === 'transfer' ? 'Bank transfer' : 'POS terminal'}
+              <Input type="number" min="0" step="0.01" inputMode="decimal" value={splitAmounts[method]} onChange={e => setSplitAmounts(current => ({ ...current, [method]: e.target.value }))} className="h-9 tt-tabular" />
+            </label>)}
+            <p className="tt-muted text-xs">Entered: {formatCurrency(paid)} of {formatCurrency(total)}</p>
+          </div> : <div className="space-y-1">
             <Label className="text-xs">{t.pos.amount_paid_currency}</Label>
             <Input
               type="number"
@@ -1073,7 +1098,7 @@ function POSPageInner() {
                 {t.pos.change}: {formatCurrency(change)}
               </p>
             )}
-          </div>
+          </div>}
 
           {/* Complete Sale Button — README §9.2 big-touch primary CTA */}
           <div className="sticky bottom-0 -mx-4 border-t border-border bg-card/95 px-4 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur">

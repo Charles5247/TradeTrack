@@ -46,6 +46,7 @@ function SignupForm() {
     formState: { errors },
   } = useForm<SignupFormData>({
     resolver: zodResolver(signupSchema),
+    defaultValues: { country: 'Nigeria' },
   });
 
   const onSubmit = async (data: SignupFormData) => {
@@ -56,6 +57,8 @@ function SignupForm() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           business_name: data.business_name,
+          country: data.country,
+          state: data.state,
           industry: data.industry,
           full_name: data.full_name,
           email: data.email,
@@ -147,6 +150,10 @@ function SignupForm() {
           />
         </div>
 
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="space-y-2"><Label htmlFor="country">Business country</Label><Input id="country" placeholder="Nigeria" {...register('country')} error={errors.country?.message} disabled={isLoading} /></div>
+          <div className="space-y-2"><Label htmlFor="state">Business state / region</Label><Input id="state" placeholder="e.g. Kaduna" {...register('state')} error={errors.state?.message} disabled={isLoading} /></div>
+        </div>
         <div className="space-y-2">
           <Label htmlFor="full_name"><TranslatedText text={"Your name"} /></Label>
           <Input

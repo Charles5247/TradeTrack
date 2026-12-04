@@ -82,7 +82,11 @@ export function Sidebar() {
     ? "TracKasuwa Platform"
     : organization?.name ?? t.app.name;
 
-  const groups = getNavGroupsForRole(user?.role as UserRole | undefined, industry);
+  const simpleMenu = organization?.settings?.simple_navigation === true && user?.role !== 'platform_owner';
+  const groups = getNavGroupsForRole(user?.role as UserRole | undefined, industry).map(group => ({
+    ...group,
+    items: simpleMenu ? group.items.filter(item => !['warehouseMemos', 'warehouses', 'transfers'].includes(item.navKey)) : group.items,
+  }));
   const WorkspaceIcon = user?.role === "platform_owner" ? Shield : Store;
 
   return (

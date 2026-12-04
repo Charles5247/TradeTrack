@@ -24,6 +24,8 @@ export const resetPasswordSchema = z.object({
 export const signupSchema = z.object({
   industry: z.string().refine((value): boolean => isIndustry(value), 'Choose your business industry'),
   business_name: z.string().min(2, 'Business name is required'),
+  country: z.string().trim().min(2, 'Country is required').max(80),
+  state: z.string().trim().min(2, 'State or region is required').max(80),
   full_name: z.string().min(2, 'Your name is required'),
   email: z.string().email('Invalid email address'),
   password: z.string().min(8, 'Password must be at least 8 characters'),
