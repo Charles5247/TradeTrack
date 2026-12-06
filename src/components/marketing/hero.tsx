@@ -1,4 +1,4 @@
-import Link from "next/link";
+﻿import Link from "next/link";
 import { ArrowRight, Check, Package, ReceiptText, ShoppingBag, WifiOff } from "lucide-react";
 import { TranslatedText as T } from "@/i18n/text";
 
@@ -6,21 +6,22 @@ import { TranslatedText as T } from "@/i18n/text";
 export function Hero() {
   return <section className="relative isolate overflow-hidden border-b border-border bg-[var(--c-bgAlt)]">
     <div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_90%_10%,color-mix(in_oklch,var(--c-primary),transparent_88%),transparent_38%)]" />
-    <div className="relative mx-auto max-w-6xl px-4 pb-16 pt-12 sm:px-6 sm:pb-24 sm:pt-20">
-      <div className="mx-auto max-w-4xl text-center">
-        <p className="tt-eyebrow mx-auto mb-6 inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary/5 px-4 py-2 text-primary"><span className="h-2 w-2 rounded-full bg-primary" /><T text="Built for Nigerian retail" /></p>
-        <h1 className="market-display text-[clamp(2.75rem,7vw,6rem)] leading-[1.02] tracking-tight"><T text="Your shop. Your numbers." /><br /><span className="text-primary"><T text="Your next move." /></span></h1>
-        <p className="mx-auto mt-6 max-w-2xl text-base leading-relaxed text-muted-foreground sm:text-xl"><T text="Record every sale, stay on top of stock, and understand your business. Built for the realities of trading in Nigeria — including unreliable internet." /></p>
-        <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
+    <div className="relative mx-auto grid max-w-6xl items-center gap-12 px-4 py-16 sm:px-6 sm:py-24 lg:grid-cols-[1.05fr_1fr] lg:gap-14 lg:py-28">
+      <div className="tt-hero-photo">
+        <p className="tt-eyebrow mb-6 inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary/5 px-4 py-2 text-primary"><span className="h-2 w-2 rounded-full bg-primary" /><T text="Built for Nigerian retail" /></p>
+        <h1 className="market-display text-[clamp(2.75rem,5.5vw,4.75rem)] leading-[1.04] tracking-tight"><T text="Your shop. Your numbers." /><br /><span className="text-primary"><T text="Your next move." /></span></h1>
+        <p className="mt-6 max-w-lg text-base leading-relaxed text-muted-foreground sm:text-lg"><T text="Record every sale, stay on top of stock, and understand your business. Built for the realities of trading in Nigeria — including unreliable internet." /></p>
+        <div className="mt-8 flex flex-col gap-3 sm:flex-row">
           <Link href="/signup" className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-primary px-6 py-3 font-semibold text-primary-foreground shadow-lg shadow-primary/15 transition-transform hover:-translate-y-0.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:w-auto"><T text="Start 30-day free trial" /><ArrowRight className="h-4 w-4" /></Link>
           <Link href="#how-it-works" className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-border bg-card px-6 py-3 font-semibold transition-colors hover:bg-secondary sm:w-auto"><T text="See how it works" /></Link>
         </div>
-        <div className="mt-5 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-sm text-muted-foreground">{["No payment needed to start", "Android and Windows", "Set up online, sell offline"].map(text => <span key={text} className="inline-flex items-center gap-1.5"><Check className="h-4 w-4 shrink-0 text-primary" /><T text={text} /></span>)}</div>
+        <div className="mt-5 flex flex-wrap gap-x-6 gap-y-2 text-sm text-muted-foreground">{["No payment needed to start", "Android and Windows", "Set up online, sell offline"].map(text => <span key={text} className="inline-flex items-center gap-1.5"><Check className="h-4 w-4 shrink-0 text-primary" /><T text={text} /></span>)}</div>
+        <p className="mt-8 text-sm text-muted-foreground"><T text="Prefer a guided setup?" />{" "}<Link href="/contact#installation" className="font-semibold text-primary underline underline-offset-4"><T text="Talk to our team" /></Link></p>
       </div>
 
-      <div className="relative mx-auto mt-14 max-w-5xl sm:mt-20">
-        <div aria-hidden="true" className="pointer-events-none absolute -inset-5 rounded-[2.5rem] bg-primary/10 blur-3xl" />
-        <div className="relative grid overflow-hidden rounded-[1.75rem] border border-border bg-card shadow-2xl shadow-primary/10 md:grid-cols-[220px_1fr]">
+      <div className="relative min-w-0">
+        <div aria-hidden="true" className="tt-blob-float-2 pointer-events-none absolute -inset-5 rounded-[2.5rem] bg-primary/15 blur-3xl" />
+        <div className="tt-hero-mockup tt-hero-contrast relative grid overflow-hidden rounded-[1.75rem] border shadow-2xl md:grid-cols-[150px_1fr]">
           <div className="border-b border-border bg-[var(--c-bgAlt)] p-5 md:border-b-0 md:border-r md:p-6">
             <div className="flex items-center gap-2 font-bold"><span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground"><ShoppingBag className="h-4 w-4" /></span>TracKasuwa</div>
             <p className="mt-8 text-xs font-semibold uppercase tracking-wider text-muted-foreground"><T text="Your workspace" /></p>
@@ -43,7 +44,6 @@ export function Hero() {
           </div>
         </div>
       </div>
-      <p className="mt-8 text-center text-sm text-muted-foreground"><T text="Prefer a guided setup?" />{" "}<Link href="/contact#installation" className="font-semibold text-primary underline underline-offset-4"><T text="Talk to our team" /></Link></p>
     </div>
   </section>;
 }

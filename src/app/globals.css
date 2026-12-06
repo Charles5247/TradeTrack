@@ -1098,6 +1098,43 @@
 .tt-input:disabled { opacity: .5; cursor: not-allowed; }
 .tt-mono { font-weight: 500; line-height: 1.5; }
 .lucide { stroke-width: 1.75; }
+/* A contrasting product preview in either theme, scoped to the marketing hero. */
+.tt-hero-contrast {
+  --c-bgAlt: #1a2940;
+  --c-surfaceAlt: #253750;
+  --c-text: #f4f7fc;
+  --c-textMuted: #b9c9db;
+  --c-border: #3b516b;
+  --c-primary: #79aaff;
+  --c-primaryFg: #101b2b;
+  --card: #142238;
+  --secondary: var(--c-surfaceAlt);
+  --muted-foreground: var(--c-textMuted);
+  --foreground: var(--c-text);
+  --border: var(--c-border);
+  --primary: var(--c-primary);
+  --primary-foreground: var(--c-primaryFg);
+  color: var(--c-text);
+  background: var(--card);
+  border-color: var(--c-border);
+  transition: transform 450ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 450ms ease;
+}
+.dark .tt-hero-contrast {
+  --c-bgAlt: #e6edf7;
+  --c-surfaceAlt: #e1e9f5;
+  --c-text: #142438;
+  --c-textMuted: #4d5e73;
+  --c-border: #b9c9db;
+  --c-primary: #2558b9;
+  --c-primaryFg: #ffffff;
+  --card: #f8faff;
+}
+.tt-hero-contrast:hover { transform: translateY(-5px); box-shadow: 0 28px 70px color-mix(in oklch, var(--c-primary), transparent 80%); }
+@keyframes tt-hero-detail-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
+.tt-hero-contrast > div:last-child > * { animation: tt-hero-detail-in 650ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.tt-hero-contrast > div:last-child > :nth-child(2) { animation-delay: 160ms; }
+.tt-hero-contrast > div:last-child > :nth-child(3) { animation-delay: 280ms; }
+.tt-hero-contrast > div:last-child > :nth-child(4) { animation-delay: 400ms; }
 @media (prefers-reduced-motion: reduce) {
  *, *::before, *::after { animation-duration: 0.01ms !important; animation-delay: 0ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
  .tt-reveal { opacity: 1; }
