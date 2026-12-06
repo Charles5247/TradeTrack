@@ -60,8 +60,10 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'Existing Mini/Small plan differs from audit; inspect before repair';
   END IF;
+  -- The live Business row has this ID; b4 is Growth in this project.
   SELECT * INTO STRICT v_business FROM public.subscription_plans
-  WHERE id = 'b4000000-0000-0000-0000-000000000004' AND name = 'Business';
+  WHERE id = 'c3d4e5f6-a7b8-9012-cdef-123456789012'
+    AND name = 'Business' AND is_active = true AND price = 30000;
 
   UPDATE public.subscription_plans
   SET name = 'Custom agreement', price = 45000, is_active = false,
