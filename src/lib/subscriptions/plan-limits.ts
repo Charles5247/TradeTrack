@@ -171,8 +171,8 @@ export function hasFeature(
 /** Ordered tier ladder — mirrors `PLAN_TIER_ORDER` in the Plans tab UI. */
 export const PLAN_TIER_ORDER = [
   "Free",
-  "Micro",
-  "Small",
+  "Lite",
+  "Mini",
   "Starter",
   "Growth",
   "Business",
@@ -185,8 +185,8 @@ export const PLAN_TIER_ORDER = [
  * and above" upgrade-prompt copy.
  */
 export const FEATURE_MIN_TIER: Record<string, string> = {
-  receipt_printing: "Micro",
-  daily_summaries: "Micro",
+  receipt_printing: "Lite",
+  daily_summaries: "Lite",
   advanced_reports: "Growth",
   warehouses: "Growth",
   vendors: "Growth",

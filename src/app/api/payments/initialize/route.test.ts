@@ -61,6 +61,12 @@ it('uses only the authenticated organization private offer price',async()=>{
  expect(response.status).toBe(200);
  expect(mocks.insert).toHaveBeenCalledWith(expect.objectContaining({organization_id:'org-from-auth',amount_kobo:13500000}));
 });
+it('blocks the reserved private plan for a merchant without its offer before creating a Zainpay checkout',async()=>{
+ const response=await POST(request({planId:'b6000000-0000-0000-0000-000000000006',billingCycle:'monthly'}));
+ expect(response.status).toBe(400);
+ expect(mocks.insert).not.toHaveBeenCalled();
+ expect(mocks.fetch).not.toHaveBeenCalled();
+});
 it('does not apply a public-plan annual discount to a private agreement',async()=>{
  mocks.privateOffer={plan_id:'plan-from-db',monthly_price:45000};
  const response=await POST(request({planId:'plan-from-db',billingCycle:'yearly'}));

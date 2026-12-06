@@ -84,20 +84,20 @@ export const FALLBACK_PLANS: Plan[] = [
     is_active: true,
   },
   {
-    id: "micro",
-    name: "Micro",
-    price: 1500,
+    id: "lite",
+    name: "Lite",
+    price: 1000,
     currency: "NGN",
     billing_cycle: "monthly",
     max_cashiers: 2,
-    max_products: 200,
+    max_products: 100,
     max_warehouses: 1,
     features: ["pos", "inventory", "basic_reports", "receipt_printing", "daily_summaries"],
     is_active: true,
   },
   {
-    id: "small",
-    name: "Small",
+    id: "mini",
+    name: "Mini",
     price: 3000,
     currency: "NGN",
     billing_cycle: "monthly",
@@ -183,8 +183,8 @@ export const FEATURE_LABELS: Record<string, string> = {
  *  in the tier immediately before it. */
 export const PLAN_TIER_ORDER = [
   "Free",
-  "Micro",
-  "Small",
+  "Lite",
+  "Mini",
   "Starter",
   "Growth",
   "Business",
@@ -195,8 +195,8 @@ export const PLAN_TIER_ORDER = [
  *  pattern of a short positioning line under the plan name. */
 export const PLAN_TAGLINES: Record<string, string> = {
   Free: "Best for getting started",
-  Micro: "For shops with up to 200 products",
-  Small: "For shops with up to 300 products",
+  Lite: "For shops with up to 100 products",
+  Mini: "For shops with up to 300 products",
   Starter: "Best for a single shop finding its rhythm",
   Growth: "Best for multi-cashier shops that need real oversight",
   Business: "Best for growing operations with multiple staff roles",
@@ -208,8 +208,8 @@ export const PLAN_TAGLINES: Record<string, string> = {
  *  design system rather than introducing new brand colors). */
 export const PLAN_ICONS: Record<string, typeof Zap> = {
   Free: Sparkles,
-  Micro: Zap,
-  Small: Zap,
+  Lite: Zap,
+  Mini: Zap,
   Starter: Zap,
   Growth: TrendingUp,
   Business: Building2,

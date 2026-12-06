@@ -5,6 +5,10 @@ const starter:RecommendationPlan={id:'starter',name:'Starter',price:8500,billing
 const micro:RecommendationPlan={...starter,id:'micro',name:'Micro',price:1500,max_products:200};
 const small:RecommendationPlan={...starter,id:'small',name:'Small',price:3000,max_products:300};
 const business:RecommendationPlan={...starter,id:'business',name:'Business',price:20000,max_products:5000,max_cashiers:10,max_warehouses:-1,features:['sales','inventory','reports','vendor_consignment','warehouse_transfers']};
+it('never recommends the reserved private plan, even when mistakenly active and cheap',()=>{
+ const privatePlan={...starter,id:'b6000000-0000-0000-0000-000000000006',name:'Marvellous San private agreement',price:1500};
+ expect(recommendPlan([privatePlan,starter],base).plan?.id).toBe('starter');
+});
 it('suggests the least expensive fitting plan regardless of revenue or sale count',()=>{
  expect(recommendPlan([business,starter],{...base,sales:100000}).plan?.id).toBe('starter');
 });

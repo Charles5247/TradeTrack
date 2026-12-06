@@ -586,7 +586,7 @@ export default function SubscriptionsPage() {
   const plans = data?.plans || FALLBACK_PLANS;
   const privateOffer = data?.privateOffer;
   const privatePlan: Plan | null = privateOffer?.plan ? {
-    ...privateOffer.plan, price: Number(privateOffer.monthly_price), currency: 'NGN', billing_cycle: 'monthly', is_active: true,
+    ...privateOffer.plan, name: 'Custom agreement', price: Number(privateOffer.monthly_price), currency: 'NGN', billing_cycle: 'monthly', is_active: true,
   } : null;
   const payments = data?.payments || [];
   const daysRemaining = subscription?.expires_at

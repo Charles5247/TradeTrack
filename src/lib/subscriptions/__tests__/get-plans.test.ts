@@ -17,8 +17,9 @@ const ALL_ROWS = [
   { id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890", name: "Basic", price: 5000, is_active: false, is_popular: false },
   { id: "b2c3d4e5-f6a7-8901-bcde-f12345678901", name: "Standard", price: 10000, is_active: false, is_popular: false },
   { id: "b1000000-0000-0000-0000-000000000001", name: "Free", price: 0, is_active: true, is_popular: false },
-  { id: "b6000000-0000-0000-0000-000000000006", name: "Micro", price: 1500, is_active: true, is_popular: false },
-  { id: "b7000000-0000-0000-0000-000000000007", name: "Small", price: 3000, is_active: true, is_popular: false },
+  { id: "b6000000-0000-0000-0000-000000000006", name: "Marvellous San private agreement", price: 1500, is_active: true, is_popular: false },
+  { id: "b8000000-0000-0000-0000-000000000008", name: "Lite", price: 1000, is_active: true, is_popular: false },
+  { id: "b7000000-0000-0000-0000-000000000007", name: "Mini", price: 3000, is_active: true, is_popular: false },
   { id: "b2000000-0000-0000-0000-000000000002", name: "Starter", price: 8500, is_active: true, is_popular: false },
   { id: "b3000000-0000-0000-0000-000000000003", name: "Growth", price: 15000, is_active: true, is_popular: true },
   { id: "b4000000-0000-0000-0000-000000000004", name: "Business", price: 30000, is_active: true, is_popular: false },
@@ -61,8 +62,8 @@ describe("getActiveSubscriptionPlans", () => {
     expect(plans!.map((p) => p.name)).toEqual([
       "Free",
       "Enterprise",
-      "Micro",
-      "Small",
+      "Lite",
+      "Mini",
       "Starter",
       "Growth",
       "Business",
@@ -96,14 +97,14 @@ describe("getActiveSubscriptionPlans", () => {
 });
 
 describe("getAllSubscriptionPlansForCatalogManagement", () => {
-  it("returns ALL 13 rows (active and inactive) for platform_owner catalog management, unfiltered", async () => {
+  it("returns ALL 14 rows (active and inactive) for platform_owner catalog management, unfiltered", async () => {
     const supabase = fakeSupabase(ALL_ROWS);
     const plans = await getAllSubscriptionPlansForCatalogManagement(
       supabase as never,
     );
 
     expect(plans).not.toBeNull();
-    expect(plans).toHaveLength(13);
+    expect(plans).toHaveLength(14);
     // Legacy/inactive rows ARE expected to be visible here — this is the
     // platform_owner-only catalog-management view, by design.
     expect(plans!.some((p) => p.name === "Basic")).toBe(true);
@@ -135,7 +136,7 @@ describe("consistency: both surfaces' active-plan queries return IDENTICAL data"
     const allRows = await getAllSubscriptionPlansForCatalogManagement(
       supabase as never,
     );
-    const derivedActive = allRows!.filter((p) => p.is_active);
+    const derivedActive = allRows!.filter((p) => p.is_active && p.id !== "b6000000-0000-0000-0000-000000000006");
     expect(new Set(activeFromSurfaceA!.map((p) => p.id))).toEqual(
       new Set(derivedActive.map((p) => p.id)),
     );

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { getZainpayConfig } from '@/lib/zainpay-config';
 import { BILLING_MONTHS, billingPrice, privateAgreementPrice, type BillingCycle } from '@/lib/subscriptions/billing-cycle';
 import { paymentAdmin, checkoutUrl } from '@/lib/subscriptions/zainpay-checkout';
+import { PRIVATE_AGREEMENT_PLAN_ID } from '@/lib/subscriptions/private-plan';
 
 function automaticRenewalAvailable(config: ReturnType<typeof getZainpayConfig>): boolean {
   return config.mode === 'live' && Boolean(config.publicKey && (config.defaultZainbox || config.zainboxCode)
@@ -38,6 +39,8 @@ export async function POST(request: NextRequest) {
     if (offerError && !['PGRST205', '42P01'].includes(offerError.code))
       return NextResponse.json({ error: 'Unable to verify subscription offer' }, { status: 503 });
     const privatePrice = privateOffer ? Number(privateOffer.monthly_price) : null;
+    if (body.planId === PRIVATE_AGREEMENT_PLAN_ID && !privateOffer)
+      return NextResponse.json({ error: 'This plan is not available for checkout' }, { status: 400 });
     if (planError || !plan || plan.billing_cycle !== 'monthly' || plan.currency !== 'NGN'
       || (privateOffer ? !Number.isFinite(privatePrice) || privatePrice! <= 0 : !plan.is_active || Number(plan.price) <= 0 || /trial|enterprise|free/i.test(plan.name)))
       return NextResponse.json({ error: 'This plan is not available for checkout' }, { status: 400 });
