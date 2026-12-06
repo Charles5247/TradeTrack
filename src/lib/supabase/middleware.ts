@@ -21,6 +21,7 @@ const PROTECTED_PREFIXES = [
   "/settings",
   "/admin",
   "/merchants",
+  "/merchant-reviews",
 ];
 
 // Auth-only routes (redirect logged-in users away from these).

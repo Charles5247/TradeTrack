@@ -29,7 +29,8 @@ export default function ForgotPasswordPage() {
     try {
       const supabase = createClient();
       const { error } = await supabase.auth.resetPasswordForEmail(data.email, {
-        redirectTo: `${window.location.origin}/reset-password`,
+        // Desktop shells can run at localhost; recovery must open the web app.
+        redirectTo: "https://www.trackasuwa.com/reset-password",
       });
       if (error) throw error;
       setSent(true);

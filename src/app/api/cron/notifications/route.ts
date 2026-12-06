@@ -8,8 +8,15 @@ export async function GET(request: NextRequest) {
   const expected = process.env.CRON_SECRET;
   if (!expected || request.headers.get('authorization') !== `Bearer ${expected}`) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   const admin = paymentAdmin();
-  const { error: reminderError } = await admin.rpc('generate_scheduled_notifications');
-  if (reminderError) console.warn('[notifications] scheduled reminder generation unavailable', { reason: reminderError.message });
+  const { error: reminderError } = await admin.rpc('generate_subscription_lifecycle_emails');
+  if (reminderError && reminderError.code !== 'PGRST202') {
+    console.warn('[notifications] subscription email generation unavailable', { reason: reminderError.message });
+    return NextResponse.json({ error: 'Subscription notices unavailable' }, { status: 503 });
+  }
+  if (reminderError) {
+    const { error: legacyError } = await admin.rpc('generate_scheduled_notifications');
+    if (legacyError) return NextResponse.json({ error: 'Subscription notices unavailable' }, { status: 503 });
+  }
   const { error: anomalyError } = await admin.rpc('generate_unusual_sale_notifications');
   if (anomalyError) console.warn('[notifications] unusual-sale alerts unavailable', { reason: anomalyError.message });
   const { data: jobs, error } = await admin.from('notification_delivery_outbox').select('id,notification_id,channel,attempts').in('status', ['pending','failed']).lt('attempts', 5).order('created_at').limit(100);
@@ -23,7 +30,7 @@ export async function GET(request: NextRequest) {
     try {
       if (job.channel === 'email') {
         if (!process.env.RESEND_API_KEY || !process.env.RESEND_FROM || !recipient?.email) throw new Error('Resend sender/domain or recipient email is not configured');
-        const response = await new Resend(process.env.RESEND_API_KEY).emails.send({ from: process.env.RESEND_FROM, to: recipient.email, subject: notification?.title || 'TracKasuwa notification', text: notification?.body || notification?.message || '' });
+        const response = await new Resend(process.env.RESEND_API_KEY).emails.send({ from: process.env.RESEND_FROM, to: recipient.email, replyTo: 'support@trackasuwa.com', subject: notification?.title || 'TracKasuwa notification', text: notification?.body || notification?.message || '' }, { idempotencyKey: job.id });
         if (response.error) throw new Error(response.error.message);
       } else {
         const provider = configuredSmsProvider();

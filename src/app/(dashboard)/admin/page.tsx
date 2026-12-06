@@ -120,7 +120,7 @@ interface MerchantHealth {
   organizationId: string;
   name: string;
   contactEmail: string;
-  plan: 'Paid' | 'Trial' | 'Expired or unpaid';
+  plan: 'Paid' | 'Trial' | 'Expired paid' | 'Expired trial' | 'Unpaid';
   trialDaysLeft: number | null;
   lastOpenedAt: string | null;
 }
@@ -132,6 +132,7 @@ export default function AdminPage() {
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState("overview");
   const [refreshKey, setRefreshKey] = useState(0);
+  const [healthFilter, setHealthFilter] = useState('All');
 
   // ── Access guard ─────────────────────────────────────────────────────────
   // Platform Owner dashboard: TracKasuwa's own cross-org staff only.
@@ -303,7 +304,7 @@ export default function AdminPage() {
       const [merchantRows, organizations, subscriptions, activity] = await Promise.all([
         loadAll(supabase.from('merchants').select('organization_id,business_name,contact_email').order('created_at')),
         loadAll(supabase.from('organizations').select('id,subscription_status,trial_ends_at').order('created_at')),
-        loadAll(supabase.from('subscriptions').select('organization_id,status,expires_at').eq('status', 'active').order('expires_at', { ascending: false })),
+        loadAll(supabase.from('subscriptions').select('organization_id,status,expires_at,created_at').order('created_at', { ascending: false })),
         loadAll(supabase.from('merchant_app_activity' as never).select('organization_id,last_opened_at').order('organization_id')).catch(error => {
           const failure = error as { code?: string };
           if (failure.code === '42P01' || failure.code === 'PGRST205') return [];
@@ -311,18 +312,29 @@ export default function AdminPage() {
         }),
       ]);
       const orgById = new Map((organizations as Array<{ id: string; subscription_status: string; trial_ends_at: string | null }>).map(org => [org.id, org]));
-      const paidOrgs = new Set((subscriptions as Array<{ organization_id: string; expires_at: string }>).filter(sub => new Date(sub.expires_at).getTime() > Date.now()).map(sub => sub.organization_id));
+      const latestByOrg = new Map<string, { status: string; expires_at: string }>();
+      for (const sub of subscriptions as Array<{ organization_id: string; status: string; expires_at: string }>) {
+        if (!latestByOrg.has(sub.organization_id)) latestByOrg.set(sub.organization_id, sub);
+      }
       const openedByOrg = new Map((activity as Array<{ organization_id: string; last_opened_at: string }>).map(row => [row.organization_id, row.last_opened_at]));
       return (merchantRows as Array<{ organization_id: string; business_name: string; contact_email: string }>).map(merchant => {
         const org = orgById.get(merchant.organization_id);
+        const latest = latestByOrg.get(merchant.organization_id);
+        const paidActive = latest?.status === 'active' && new Date(latest.expires_at).getTime() > Date.now();
         const trialEnd = org?.trial_ends_at ? new Date(org.trial_ends_at).getTime() : 0;
-        const trialDaysLeft = org?.subscription_status === 'trial' && trialEnd > Date.now()
+        const trialActive = !paidActive && (!latest || latest.status === 'trial')
+          && org?.subscription_status === 'trial' && trialEnd > Date.now();
+        const trialDaysLeft = trialActive
           ? Math.ceil((trialEnd - Date.now()) / 86_400_000) : null;
+        const plan: MerchantHealth['plan'] = paidActive ? 'Paid'
+          : trialActive ? 'Trial'
+          : latest && latest.status !== 'trial' ? 'Expired paid'
+          : trialEnd > 0 ? 'Expired trial' : 'Unpaid';
         return {
           organizationId: merchant.organization_id,
           name: merchant.business_name,
           contactEmail: merchant.contact_email,
-          plan: paidOrgs.has(merchant.organization_id) ? 'Paid' : trialDaysLeft !== null ? 'Trial' : 'Expired or unpaid',
+          plan,
           trialDaysLeft,
           lastOpenedAt: openedByOrg.get(merchant.organization_id) ?? null,
         };
@@ -391,6 +403,7 @@ export default function AdminPage() {
   const trialMerchants = merchantHealth.filter(merchant => merchant.plan === 'Trial').length;
   const liveMerchants = merchantHealth.filter(merchant => merchant.lastOpenedAt && Date.now() - new Date(merchant.lastOpenedAt).getTime() < 5 * 60_000).length;
   const activeSevenDays = merchantHealth.filter(merchant => merchant.lastOpenedAt && Date.now() - new Date(merchant.lastOpenedAt).getTime() < 7 * 86_400_000).length;
+  const visibleMerchantHealth = merchantHealth.filter(merchant => healthFilter === 'All' || merchant.plan === healthFilter);
 
   // ── Access denied ─────────────────────────────────────────────────────────
   if (!isOwnerOrAdmin) {
@@ -461,6 +474,11 @@ export default function AdminPage() {
       <Card>
         <CardHeader><CardTitle>Merchant subscriptions and app activity</CardTitle><CardDescription>Activity tracking starts when merchants open the updated app online.</CardDescription></CardHeader>
         <CardContent className="space-y-5">
+          <label className="block max-w-xs text-sm">Show subscriptions
+            <select className="mt-2 min-h-11 w-full rounded-lg border border-input bg-card px-3" value={healthFilter} onChange={event => setHealthFilter(event.target.value)}>
+              {['All','Paid','Trial','Expired paid','Expired trial','Unpaid'].map(value => <option key={value} value={value}>{value}</option>)}
+            </select>
+          </label>
           <ResponsiveContainer width="100%" height={180}>
             <BarChart data={[{ name: 'Paid', count: paidMerchants }, { name: 'Trial', count: trialMerchants }, { name: 'Live now', count: liveMerchants }, { name: 'Active 7 days', count: activeSevenDays }]}>
               <CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="name" tick={{ fontSize: 11 }} /><YAxis allowDecimals={false} /><Tooltip /><Bar dataKey="count" fill="var(--c-primary)" radius={[4, 4, 0, 0]} />
@@ -468,7 +486,7 @@ export default function AdminPage() {
           </ResponsiveContainer>
           <div className="max-h-96 overflow-auto">
             <Table><TableHeader><TableRow><TableHead>Merchant</TableHead><TableHead>Subscription</TableHead><TableHead>Trial left</TableHead><TableHead>Last opened</TableHead><TableHead>Notice</TableHead></TableRow></TableHeader>
-              <TableBody>{merchantHealth.map(merchant => <TableRow key={merchant.organizationId}>
+              <TableBody>{visibleMerchantHealth.map(merchant => <TableRow key={merchant.organizationId}>
                 <TableCell><div className="font-medium">{merchant.name}</div><div className="text-xs tt-muted">{merchant.contactEmail}</div></TableCell>
                 <TableCell>{merchant.plan}</TableCell><TableCell>{merchant.trialDaysLeft === null ? '—' : `${merchant.trialDaysLeft} day(s)`}</TableCell>
                 <TableCell>{merchant.lastOpenedAt ? new Date(merchant.lastOpenedAt).toLocaleString('en-NG', { timeZone: 'Africa/Lagos' }) : 'No activity recorded yet'}</TableCell>

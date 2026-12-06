@@ -110,10 +110,14 @@ async function fetchCategories() {
   } catch { return cached(); }
 }
 
-async function deleteProduct(id: string) {
+async function deleteProduct({ id, organizationId }: { id: string; organizationId: string }) {
   const supabase = createClient();
-  const { error } = await supabase.from('products').delete().eq('id', id);
-  if (error) throw error;
+  const { data, error } = await supabase.from('products').delete()
+    .eq('id', id).eq('organization_id', organizationId).select('id');
+  if (error?.code === '23503')
+    throw new Error('This product has linked stock or transaction records. Mark it discontinued instead of deleting it.');
+  if (error) throw new Error('Could not delete this product. Check your connection and permissions.');
+  if (!data?.length) throw new Error('The product was not deleted. Refresh the list and check your access.');
 }
 
 export default function ProductsPage() {
@@ -241,12 +245,13 @@ function ProductsPageInner() {
       queryClient.invalidateQueries({ queryKey: ['products'] });
       toast.success(t.products.deleted_success);
     },
-    onError: () => toast.error(t.products.delete_failed),
+    onError: (error: Error) => toast.error(error.message || t.products.delete_failed),
   });
 
   const handleDelete = (product: Product) => {
     if (confirm(t.products.delete_confirm.replace('{name}', product.name))) {
-      deleteMutation.mutate(product.id);
+      if (!user?.organization_id) return toast.error('Your business could not be verified. Sign in again.');
+      deleteMutation.mutate({ id: product.id, organizationId: user.organization_id });
     }
   };
 

@@ -11,7 +11,7 @@ export default async function ContactInbox() {
   if(profile?.role!=='platform_owner')return <p><TranslatedText text="Access denied" /></p>;
   const {data,error}=await db.from('contact_messages' as never).select('*').order('created_at',{ascending:false}).limit(100);
   return <section className="mx-auto max-w-4xl space-y-6 p-4 sm:p-8"><h1 className="text-3xl font-semibold"><TranslatedText text="Contact messages" /></h1>
-    <Link href="/reviews" className="inline-block underline"><TranslatedText text="Merchant reviews" /></Link>
+    <Link href="/merchant-reviews" className="inline-block underline"><TranslatedText text="Merchant reviews" /></Link>
     {error ? <p role="alert"><TranslatedText text="Please try again." /></p> : !(data?.length) ? <p><TranslatedText text="No messages yet." /></p> :
     (data as unknown as Message[]).map(message=><article key={message.id} className="space-y-3 rounded-xl border border-border p-5">
       <h2 className="font-semibold">{message.name} · {message.business_name}</h2>
