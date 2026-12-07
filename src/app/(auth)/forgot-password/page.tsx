@@ -34,9 +34,9 @@ export default function ForgotPasswordPage() {
       });
       if (error) throw error;
       setSent(true);
-      toast.success('Password reset email sent!');
-    } catch {
-      toast.error('Failed to send reset email. Please try again.');
+      toast.success('If this email has an account, a reset link will arrive shortly.');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not request a reset link. Please try again.');
     } finally {
       setIsLoading(false);
     }
@@ -56,7 +56,7 @@ export default function ForgotPasswordPage() {
           >
             <Mail className="h-6 w-6" style={{ color: 'var(--c-success)' }} strokeWidth={1.75} />
           </div>
-          <p className="tt-muted text-sm mb-4"><TranslatedText text={"We have sent a password reset link to your email address."} /></p>
+          <p className="tt-muted text-sm mb-4"><TranslatedText text={"If this email has an account, check its inbox and spam folder for a new reset link."} /></p>
           <Link href="/login">
             <Button variant="outline" className="w-full">
               <ArrowLeft className="h-4 w-4 mr-2" strokeWidth={1.75} /><TranslatedText text={"Back to Login"} /></Button>

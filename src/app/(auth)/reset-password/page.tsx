@@ -23,36 +23,46 @@ export default function ResetPasswordPage() {
     const supabase = createClient();
     const hash = new URLSearchParams(window.location.hash.slice(1));
     const query = new URLSearchParams(window.location.search);
-    const recoveryLink = hash.get("type") === "recovery" || query.has("code") || query.has("token_hash");
+    const tokenHash = query.get("type") === "recovery" ? query.get("token_hash") : null;
+    const code = query.get("code");
+    const implicitToken = hash.get("type") === "recovery" ? hash.get("access_token") : null;
+    const recoveryLink = Boolean(tokenHash || code || implicitToken);
     const linkError = hash.get("error_description") || query.get("error_description");
     if (linkError) {
       queueMicrotask(() => { if (active) setMessage("This reset link is invalid or expired. Request a new one."); });
       return;
     }
-    if (!recoveryLink) {
-      queueMicrotask(() => { if (active) setMessage("Open the reset link from your email to set a new password."); });
-      return;
-    }
+    let recovered = false;
+    const markRecovered = () => {
+      recovered = true;
+      if (active) { setReady(true); setMessage(""); }
+    };
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       if (active && event === "PASSWORD_RECOVERY" && session) {
-        setReady(true);
-        setMessage("");
+        markRecovered();
       }
     });
+    if (!recoveryLink) {
+      queueMicrotask(() => { if (active && !recovered) setMessage("Open the reset link from your email to set a new password."); });
+      return () => { active = false; subscription.unsubscribe(); };
+    }
     const exchange = async () => {
-      if (query.get("token_hash"))
-        return supabase.auth.verifyOtp({ token_hash: query.get("token_hash")!, type: "recovery" });
-      const existing = await supabase.auth.getSession();
-      if (existing.data.session || !query.get("code")) return existing;
-      return supabase.auth.exchangeCodeForSession(query.get("code")!);
+      if (tokenHash) return supabase.auth.verifyOtp({ token_hash: tokenHash, type: "recovery" });
+      // A previously signed-in account must never replace this link's recovery session.
+      if (code) return supabase.auth.exchangeCodeForSession(code);
+      const current = await supabase.auth.getSession();
+      return current.data.session?.access_token === implicitToken
+        ? current
+        : { data: { session: null }, error: current.error };
     };
     void exchange().then(({ data, error }) => {
       if (active && data.session && !error) {
-        setReady(true);
-        setMessage("");
-      } else if (active) {
+        markRecovered();
+      } else if (active && !recovered) {
         setMessage("This reset link is invalid or expired. Request a new one.");
       }
+    }).catch(() => {
+      if (active && !recovered) setMessage("Could not verify this reset link. Check your connection and try again.");
     });
     return () => { active = false; subscription.unsubscribe(); };
   }, []);
