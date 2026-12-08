@@ -1,6 +1,7 @@
 "use client";
 import { TranslatedText, useCopy } from '@/i18n/text';
 import { INDUSTRIES } from '@/lib/industries';
+import { NIGERIAN_STATES } from '@/lib/ai/local-price-contract';
 
 
 import React, { useState } from "react";
@@ -506,7 +507,7 @@ function CreateMerchantDialog({
                 <Label>{t.merchants.country}</Label>
                 <Select
                   value={form.country}
-                  onValueChange={(v) => updateForm("country", v)}
+                  onValueChange={(v) => setForm(current => ({ ...current, country: v, state: '' }))}
                 >
                   <SelectTrigger>
                     <SelectValue />
@@ -571,11 +572,16 @@ function CreateMerchantDialog({
               </div>
               <div>
                 <Label>{t.merchants.state}</Label>
-                <Input
-                  value={form.state}
-                  onChange={(e) => updateForm("state", e.target.value)}
-                  placeholder={t.merchants.state_placeholder}
-                />
+                {form.country === 'Nigeria' ? (
+                  <Select value={form.state} onValueChange={(value) => updateForm('state', value)}>
+                    <SelectTrigger><SelectValue placeholder="Choose a state or FCT" /></SelectTrigger>
+                    <SelectContent>
+                      {NIGERIAN_STATES.map(state => <SelectItem key={state} value={state}>{state}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <Input value={form.state} onChange={(e) => updateForm('state', e.target.value)} placeholder={t.merchants.state_placeholder} />
+                )}
               </div>
             </div>
           </div>

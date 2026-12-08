@@ -4,7 +4,7 @@ import { TranslatedText, useCopy } from '@/i18n/text';
 
 import React, { Suspense, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -15,6 +15,7 @@ import { AuthShell } from "@/components/layout/auth-shell";
 import { signupSchema, type SignupFormData } from "@/lib/validations";
 import { createClient } from "@/lib/supabase/client";
 import { INDUSTRIES } from '@/lib/industries';
+import { NIGERIAN_STATES } from '@/lib/ai/local-price-contract';
 import {
   saveOfflineAuthSession,
   saveRememberedLogin,
@@ -42,12 +43,15 @@ function SignupForm() {
 
   const {
     register,
+    control,
+    setValue,
     handleSubmit,
     formState: { errors },
   } = useForm<SignupFormData>({
     resolver: zodResolver(signupSchema),
     defaultValues: { country: 'Nigeria' },
   });
+  const country = useWatch({ control, name: 'country' });
 
   const onSubmit = async (data: SignupFormData) => {
     setIsLoading(true);
@@ -151,8 +155,17 @@ function SignupForm() {
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2">
-          <div className="space-y-2"><Label htmlFor="country">Business country</Label><Input id="country" placeholder="Nigeria" {...register('country')} error={errors.country?.message} disabled={isLoading} /></div>
-          <div className="space-y-2"><Label htmlFor="state">Business state / region</Label><Input id="state" placeholder="e.g. Kaduna" {...register('state')} error={errors.state?.message} disabled={isLoading} /></div>
+          <div className="space-y-2"><Label htmlFor="country">Business country</Label><Input id="country" placeholder="Nigeria" {...register('country', { onChange: () => setValue('state', '') })} error={errors.country?.message} disabled={isLoading} /></div>
+          <div className="space-y-2">
+            <Label htmlFor="state">Business state / region</Label>
+            {country?.trim().toLowerCase() === 'nigeria' ? (
+              <select id="state" {...register('state')} disabled={isLoading} className="min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2">
+                <option value="">Choose a state or FCT</option>
+                {NIGERIAN_STATES.map(state => <option key={state} value={state}>{state}</option>)}
+              </select>
+            ) : <Input id="state" placeholder="State or region" {...register('state')} disabled={isLoading} />}
+            {errors.state && <p role="alert" className="text-sm text-destructive">{errors.state.message}</p>}
+          </div>
         </div>
         <div className="space-y-2">
           <Label htmlFor="full_name"><TranslatedText text={"Your name"} /></Label>
