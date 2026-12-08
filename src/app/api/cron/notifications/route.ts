@@ -3,6 +3,7 @@ import { Resend } from 'resend';
 import { paymentAdmin } from '@/lib/subscriptions/zainpay-checkout';
 import { configuredSmsProvider } from '@/lib/notifications/sms-provider';
 import { deliverPushJobs } from '@/lib/notifications/push-delivery';
+import { notificationEmailHtml } from '@/lib/notifications/email-template';
 
 export async function GET(request: NextRequest) {
   const expected = process.env.CRON_SECRET;
@@ -25,12 +26,14 @@ export async function GET(request: NextRequest) {
   let skipped = 0;
   for (const job of jobs || []) {
     let smsCharged = false;
-    const { data: notification } = await admin.from('notifications').select('id,user_id,title,body,message').eq('id', job.notification_id).maybeSingle();
+    const { data: notification } = await admin.from('notifications').select('id,user_id,type,title,body,message').eq('id', job.notification_id).maybeSingle();
     const { data: recipient } = notification?.user_id ? await admin.from('users').select('email,phone').eq('id', notification.user_id).maybeSingle() : { data: null };
     try {
       if (job.channel === 'email') {
         if (!process.env.RESEND_API_KEY || !process.env.RESEND_FROM || !recipient?.email) throw new Error('Resend sender/domain or recipient email is not configured');
-        const response = await new Resend(process.env.RESEND_API_KEY).emails.send({ from: process.env.RESEND_FROM, to: recipient.email, replyTo: 'support@trackasuwa.com', subject: notification?.title || 'TracKasuwa notification', text: notification?.body || notification?.message || '' }, { idempotencyKey: job.id });
+        const title = notification?.title || 'TracKasuwa notification';
+        const body = notification?.body || notification?.message || '';
+        const response = await new Resend(process.env.RESEND_API_KEY).emails.send({ from: process.env.RESEND_FROM, to: recipient.email, replyTo: 'support@trackasuwa.com', subject: title, text: body, html: notificationEmailHtml({ title, body, type: notification?.type }) }, { idempotencyKey: job.id });
         if (response.error) throw new Error(response.error.message);
       } else {
         const provider = configuredSmsProvider();
