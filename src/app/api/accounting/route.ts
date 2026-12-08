@@ -27,8 +27,11 @@ export async function GET(request: Request) {
     const withinDates = (value: string) => (!params.get('from') || lagosDay(value) >= params.get('from')!) && (!params.get('to') || lagosDay(value) <= params.get('to')!);
     const visible = [...sales, ...history].filter(s => withinDates(s.created_at));
     const visibleExpenses = expenses.filter(e => withinDates(e.incurred_at));
+    const { data: expenseActors, error: actorsError } = await db.from('users').select('id,full_name').eq('organization_id', org);
+    if (actorsError) throw actorsError;
+    const actorNames = new Map((expenseActors ?? []).map(actor => [actor.id, actor.full_name]));
     const reportSales = visible.map(s => corrected.has(s.id) ? { ...s, amount_paid: s.total, payment_status: 'paid' } : s);
-    return Response.json({ expenses_available: expensesAvailable, daily: dailySales(reportSales, reversed), cash_movement: dailyCashMovement(reportSales, visibleExpenses.filter(e => !voidedExpenseIds.has(e.id)), reversed), expenses: visibleExpenses.map(e => ({ ...e, voided: voidedExpenseIds.has(e.id) })), mismatches: vendorMismatches(vendors, sales, corrected),
+    return Response.json({ expenses_available: expensesAvailable, daily: dailySales(reportSales, reversed), cash_movement: dailyCashMovement(reportSales, visibleExpenses.filter(e => !voidedExpenseIds.has(e.id)), reversed), expenses: visibleExpenses.map(e => ({ ...e, recorded_by_name: actorNames.get(e.recorded_by) ?? 'Former staff member', voided: voidedExpenseIds.has(e.id) })), mismatches: vendorMismatches(vendors, sales, corrected),
       exceptions: [...reversals, ...visible.filter(s => Number(s.discount) > 0), ...movements.filter(m => m.movement_type === 'adjustment')],
       movements: movements.filter(m => m.reference_type === 'inventory_ledger'), closes, sales: visible }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) { return Response.json({ error: error instanceof Error ? error.message : 'Accounting unavailable' }, { status: 403 }); }

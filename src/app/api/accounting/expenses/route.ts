@@ -11,7 +11,7 @@ export async function POST(request: Request) {
     const body: unknown = await request.json();
     if (!body || typeof body !== 'object') return Response.json({ error: 'Invalid expense' }, { status: 400 });
     const input = body as Record<string, unknown>;
-    const { db, profile, org } = await apiContext(input.action === 'void' ? ['business_owner'] : ['business_owner', 'admin']);
+    const { db, profile, org } = await apiContext(input.action === 'void' ? ['business_owner'] : ['business_owner', 'admin', 'cashier']);
     if (input.action === 'void') {
       const expenseId = input.expense_id;
       const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
@@ -42,10 +42,10 @@ export async function POST(request: Request) {
       return Response.json({ error: 'Enter a valid amount, payment source, category and description' }, { status: 400 });
     }
     const expense = { id, organization_id: org, recorded_by: profile.id, amount, payment_source: paymentSource, category, description };
-    const { data: existing, error: lookupError } = await db.from('business_expenses').select('id,amount,payment_source,category,description').eq('id', id).eq('organization_id', org).maybeSingle();
+    const { data: existing, error: lookupError } = await db.from('business_expenses').select('id,recorded_by,amount,payment_source,category,description').eq('id', id).eq('organization_id', org).maybeSingle();
     if (lookupError) throw lookupError;
     if (existing) {
-      if (Number(existing.amount) !== amount || existing.payment_source !== expense.payment_source || existing.category !== expense.category || existing.description !== description) {
+      if (existing.recorded_by !== profile.id || Number(existing.amount) !== amount || existing.payment_source !== expense.payment_source || existing.category !== expense.category || existing.description !== description) {
         return Response.json({ error: 'This expense ID was already used with different details' }, { status: 409 });
       }
       return Response.json({ id, already_recorded: true });
