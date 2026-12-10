@@ -91,7 +91,17 @@ export const useCartStore = create<CartState>()(
       owner_scope: undefined,
       checkout_id: undefined,
       bindOwner: (scope) => {
-        if (get().owner_scope !== scope) set({ ...defaultCart, checkout_id: undefined, owner_scope: scope });
+        if (get().owner_scope === scope) return;
+        const previous = get();
+        const organizationId = scope.split(':')[0];
+        // Existing installations saved a cart without an owner marker. Keep
+        // that cart only when every line positively belongs to this business.
+        if (!previous.owner_scope && previous.items.length > 0 &&
+            previous.items.every(item => item.product.organization_id === organizationId)) {
+          set({ owner_scope: scope });
+          return;
+        }
+        set({ ...defaultCart, checkout_id: undefined, owner_scope: scope });
       },
       restoreCart: (cart) => set({ ...cart, checkout_id: cart.checkout_id || generateId() }),
       ensureCheckoutId: () => {

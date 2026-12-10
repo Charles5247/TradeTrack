@@ -19,4 +19,12 @@ describe('active POS cart owner scope', () => {
     useCartStore.getState().bindOwner('org-b:user-b');
     expect(useCartStore.getState().owner_scope).toBe('org-b:user-b');
   });
+  it('keeps a legacy cart only when its products belong to the current business', () => {
+    useCartStore.setState({ owner_scope: undefined, items: [{ product: { id: 'p', organization_id: 'org-a' }, warehouse_id: 'w', quantity: 1, unit_price: 10, discount: 0 } as never] });
+    useCartStore.getState().bindOwner('org-a:user-a');
+    expect(useCartStore.getState().items).toHaveLength(1);
+    useCartStore.setState({ owner_scope: undefined, items: [{ product: { id: 'p', organization_id: 'org-b' }, warehouse_id: 'w', quantity: 1, unit_price: 10, discount: 0 } as never] });
+    useCartStore.getState().bindOwner('org-a:user-a');
+    expect(useCartStore.getState().items).toHaveLength(0);
+  });
 });
