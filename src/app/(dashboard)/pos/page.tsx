@@ -3,7 +3,7 @@ import { TranslatedText } from '@/i18n/text';
 import { productVariantLabel } from '@/lib/industries';
 
 
-import React, { useState, useRef, useCallback, useEffect } from "react";
+import React, { useState, useRef, useCallback, useEffect, useLayoutEffect } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import {
   Search,
@@ -57,6 +57,7 @@ import { persistOfflineSale } from "@/lib/offline/sales";
 import { generateId } from "@/lib/utils/id";
 import { requireOnline } from "@/lib/utils/network";
 import { visibleWarehouseIds } from '@/lib/warehouses/staff-visibility';
+import { listParkedCarts, parkCart, removeParkedCart, type ParkedCart } from '@/lib/pos/parked-carts';
 
 async function cartFingerprint(items: CartItem[], subtotal: number) {
   const canonical = JSON.stringify({ subtotal: Number(subtotal.toFixed(2)), items: items.map(item => ({ product_id: item.product.id, warehouse_id: item.warehouse_id, quantity: item.quantity, unit_price: item.unit_price, discount: item.discount })).sort((a, b) => `${a.product_id}:${a.warehouse_id}`.localeCompare(`${b.product_id}:${b.warehouse_id}`)) });
@@ -284,6 +285,8 @@ function POSPageInner() {
   );
   const [lastSaleItems, setLastSaleItems] = useState<CartItem[]>([]);
   const [isHydrated, setIsHydrated] = useState(false);
+  const [parkedCarts, setParkedCarts] = useState<ParkedCart[]>([]);
+  const cartScope = user?.organization_id && user.id ? `${user.organization_id}:${user.id}` : '';
   const searchRef = useRef<HTMLInputElement>(null);
   const printer = usePrinter();
   const [showPrinterMenu, setShowPrinterMenu] = useState(false);
@@ -337,9 +340,74 @@ function POSPageInner() {
     enabled: !!cart.warehouse_id,
   });
 
-  useEffect(() => {
-    setIsHydrated(true);
-  }, []);
+  useLayoutEffect(() => {
+    let active = true;
+    if (!cartScope) {
+      queueMicrotask(() => { if (active) { setIsHydrated(false); setParkedCarts([]); } });
+      return () => { active = false; };
+    }
+    const bind = () => {
+      useCartStore.getState().bindOwner(cartScope);
+      queueMicrotask(() => {
+        if (!active) return;
+        setParkedCarts(listParkedCarts(cartScope));
+        setIsHydrated(true);
+      });
+    };
+    if (useCartStore.persist.hasHydrated()) bind();
+    else {
+      const unsubscribe = useCartStore.persist.onFinishHydration(bind);
+      return () => { active = false; unsubscribe(); };
+    }
+    return () => { active = false; };
+  }, [cartScope]);
+
+  const resetDraftInputs = () => {
+    setAmountPaid(''); setSplitAmounts({ cash: '', transfer: '', pos_terminal: '' });
+    setCustomerName(''); setCustomerPhone(''); setSaleType('retail');
+    setCreditAuthorizedBy(''); setNotes(''); setPaymentReceiptUrl('');
+    setDiscountInput(''); setDiscountReason(''); setDiscountRequestId('');
+    setDiscountCartHash(''); setDiscountStatus('none');
+  };
+
+  const handleParkCart = () => {
+    if (!cartScope || !isHydrated || !cart.items.length || checkoutLockRef.current || checkoutLocked || showReceipt || saleMutation.isPending) return;
+    try {
+      const label = (customerName.trim() || cart.customer_name?.trim() || `Customer ${parkedCarts.length + 1}`).slice(0, 80);
+      const saved = parkCart(cartScope, {
+        label,
+        cart: { items: cart.items, checkout_id: cart.ensureCheckoutId(), discount: cart.discount,
+          tax_rate: cart.tax_rate, warehouse_id: cart.warehouse_id, payment_method: cart.payment_method,
+          customer_name: cart.customer_name, customer_phone: cart.customer_phone, notes: cart.notes },
+        input: { amountPaid, splitAmounts, customerName, customerPhone, saleType,
+          creditAuthorizedBy, notes, paymentReceiptUrl, discountInput, discountReason },
+      });
+      setParkedCarts(current => [saved, ...current]);
+      cart.clearCart(); resetDraftInputs(); setMobileCartOpen(false);
+      toast.success(copy('Shopping list saved on this device'));
+    } catch { toast.error(copy('Could not save this shopping list on this device')); }
+  };
+
+  const handleResumeCart = (draft: ParkedCart) => {
+    if (!cartScope || !isHydrated || cart.items.length || checkoutLockRef.current || checkoutLocked || showReceipt || saleMutation.isPending) return;
+    if (draft.cart.items.some(item => !item?.product?.id || item.product.organization_id !== user?.organization_id || item.warehouse_id !== draft.cart.warehouse_id)) {
+      toast.error(copy('Saved list needs review before it can be opened')); return;
+    }
+    try {
+      // Remove first so a failed device write cannot put one checkout in two carts.
+      removeParkedCart(cartScope, draft.id);
+      cart.restoreCart(draft.cart);
+      setAmountPaid(draft.input.amountPaid || ''); setSplitAmounts(draft.input.splitAmounts || { cash: '', transfer: '', pos_terminal: '' });
+      setCustomerName(draft.input.customerName || ''); setCustomerPhone(draft.input.customerPhone || '');
+      setSaleType(draft.input.saleType || 'retail'); setCreditAuthorizedBy(draft.input.creditAuthorizedBy || '');
+      setNotes(draft.input.notes || ''); setPaymentReceiptUrl(draft.input.paymentReceiptUrl || '');
+      setDiscountInput(draft.input.discountInput || ''); setDiscountReason(draft.input.discountReason || '');
+      // Approval is tied to the exact cart and may have expired while parked.
+      setDiscountRequestId(''); setDiscountCartHash(''); setDiscountStatus('none');
+      setParkedCarts(listParkedCarts(cartScope)); setMobileCartOpen(true);
+      toast.success(copy('Shopping list reopened. Check stock and discounts before payment.'));
+    } catch { toast.error(copy('Could not reopen this shopping list')); }
+  };
 
   useEffect(() => {
     if (!mobileCartOpen) return;
@@ -822,6 +890,25 @@ function POSPageInner() {
               <Trash2 className="h-4 w-4" strokeWidth={1.75} />
             </Button>
           )}
+        </div>
+
+        <div className="border-b border-border p-3 space-y-2" aria-label={copy('Saved shopping lists')}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium">{copy('Saved shopping lists')} ({parkedCarts.length})</span>
+            <Button type="button" variant="outline" className="min-h-11" onClick={handleParkCart}
+              disabled={!isHydrated || !cart.items.length || checkoutLocked || saleMutation.isPending || showReceipt}>
+              {copy('Save for later')}
+            </Button>
+          </div>
+          {parkedCarts.length > 0 && <ul className="max-h-36 space-y-1 overflow-y-auto">
+            {parkedCarts.map(draft => <li key={draft.id} className="flex items-center justify-between gap-2 text-xs">
+              <span className="min-w-0 truncate">{draft.label} · {draft.cart.items.length} {copy('items')} · {new Date(draft.saved_at).toLocaleString()}</span>
+              <Button type="button" variant="ghost" className="min-h-11 shrink-0" onClick={() => handleResumeCart(draft)}
+                disabled={!isHydrated || cart.items.length > 0 || checkoutLocked || saleMutation.isPending || showReceipt}>
+                {copy('Resume')}
+              </Button>
+            </li>)}
+          </ul>}
         </div>
 
         {/* Cart Items */}

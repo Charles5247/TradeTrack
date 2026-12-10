@@ -51,7 +51,10 @@ export const useOrgStore = create<OrgState>()(
 
 // ── Cart Store (POS) ──────────────────────────────────────────
 interface CartState extends Cart {
+  owner_scope?: string;
   checkout_id?: string;
+  bindOwner: (scope: string) => void;
+  restoreCart: (cart: Cart & { checkout_id?: string }) => void;
   ensureCheckoutId: () => string;
   addItem: (item: Omit<CartItem, "discount"> & { discount?: number }) => void;
   removeItem: (productId: string) => void;
@@ -85,7 +88,12 @@ export const useCartStore = create<CartState>()(
   persist(
     (set, get) => ({
       ...defaultCart,
+      owner_scope: undefined,
       checkout_id: undefined,
+      bindOwner: (scope) => {
+        if (get().owner_scope !== scope) set({ ...defaultCart, checkout_id: undefined, owner_scope: scope });
+      },
+      restoreCart: (cart) => set({ ...cart, checkout_id: cart.checkout_id || generateId() }),
       ensureCheckoutId: () => {
         const existing = get().checkout_id;
         if (existing) return existing;
@@ -176,6 +184,7 @@ export const useCartStore = create<CartState>()(
     {
       name: "TracKasuwa-cart",
       partialize: (state) => ({
+        owner_scope: state.owner_scope,
         items: state.items,
         checkout_id: state.checkout_id,
         discount: state.discount,

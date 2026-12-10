@@ -140,6 +140,19 @@ export async function persistOfflineSale(payload: OfflineSalePayload) {
     );
   }
 
+  // Validate the whole cart in the same transaction before it commits. This
+  // also covers two lines for the same product in one checkout.
+  const remainingByProductWarehouse = new Map<string, number>();
+  for (const item of saleItems) {
+    const key = `${item.product_id}::${item.warehouse_id}`;
+    const stock = inventoryByProductWarehouse.get(key);
+    const available = remainingByProductWarehouse.get(key) ?? Number(stock?.quantity ?? NaN);
+    if (!Number.isFinite(available) || available < item.quantity) {
+      throw new Error('Not enough current stock for this item. Refresh inventory or reduce the quantity before checkout.');
+    }
+    remainingByProductWarehouse.set(key, available - item.quantity);
+  }
+
   for (const item of saleItems) {
     await transaction.objectStore('sale_items').put(item);
 
@@ -151,7 +164,7 @@ export async function persistOfflineSale(payload: OfflineSalePayload) {
     if (stock) {
       const updated = {
         ...stock,
-        quantity: Math.max(0, Number(stock.quantity ?? 0) - item.quantity),
+        quantity: Number(stock.quantity) - item.quantity,
         updated_at: createdAt,
       };
       await transaction.objectStore('inventory').put(updated);
