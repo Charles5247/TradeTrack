@@ -40,7 +40,7 @@ jobs:
 
           This update lets Android merchants export their product list to Downloads. It preserves in-app APK updates, the launcher notification badge, and product camera and gallery selection. Install over the existing app using the same signing identity. Sync queued sales and photos before updating. Do not uninstall: uninstalling removes local data.
 
-          The app opens https://trackasuwa.vercel.app/login. An internet connection is required for the first sign-in.
+          The app opens https://www.trackasuwa.com/login. An internet connection is required for the first sign-in.
 
           A SHA-256 checksum is attached. Never install assets from untrusted sources.
           NOTES

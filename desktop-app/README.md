@@ -80,7 +80,7 @@ most permanent:
    the OS environment. Takes effect immediately, no rebuild needed.
 2. **`TracKasuwa-config.json` (no rebuild)** — drop a JSON file next
    to the installed executable (or in this directory during local
-   testing) containing `{ "appUrl": "https://TracKasuwa.com" }`. Lets
+   testing) containing `{ "appUrl": "https://www.trackasuwa.com" }`. Lets
    a reseller/IT admin repoint an already-installed copy without
    rebuilding or redistributing anything.
 3. **Rebuild with the constant changed (permanent default)** — edit
@@ -90,10 +90,10 @@ most permanent:
    npx electron-builder --win --x64 --publish never
    ```
 
-**Do not assume `TracKasuwa.com` is secured yet.** `DEFAULT_APP_URL`
-remains `https://trackasuwa.vercel.app` until told otherwise — this mechanism
-only makes the domain swappable, it does not perform any actual
-domain change.
+The default production origin is `https://www.trackasuwa.com`.
+Changing the origin gives the app a separate service worker and IndexedDB store.
+Before switching an existing installation, confirm its pending offline uploads
+have synced on the old origin; do not uninstall an app holding unsynced data.
 
 Whichever method is used, the shell always launches at `{domain}/dashboard`
 (see `DEFAULT_LAUNCH_PATH` / `getLaunchUrl()` in `config.js`), not the

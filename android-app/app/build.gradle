@@ -10,15 +10,15 @@ android {
         applicationId "ng.TracKasuwa.app"
         minSdk 24
         targetSdk 34
-        versionCode 6
-        versionName "1.0.5"
+        versionCode 7
+        versionName "1.0.6"
 
         // ─────────────────────────────────────────────────────────
         // Production domain — the ONLY hardcoded copy of it in this
         // module. Use the configured TracKasuwa deployment by default.
         //
         // Override at build time without touching any source file:
-        //   ./gradlew assembleRelease -PappUrl=https://trackasuwa.com
+        //   ./gradlew assembleRelease -PappUrl=https://www.trackasuwa.com
         //
         // MainActivity.java reads this via BuildConfig.APP_URL instead
         // of a literal string constant. The path is "/login" (not the
@@ -28,7 +28,7 @@ android {
         // so returning users see no extra step.
         // ─────────────────────────────────────────────────────────
         buildConfigField "String", "APP_URL",
-            "\"${project.findProperty('appUrl') ?: 'https://trackasuwa.vercel.app'}/login\""
+            "\"${project.findProperty('appUrl') ?: 'https://www.trackasuwa.com'}/login\""
     }
 
     buildTypes {

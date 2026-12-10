@@ -47,7 +47,7 @@ function createWindow() {
 
   Menu.setApplicationMenu(buildMenu(mainWindow, checkForUpdates));
 
-  // targetOrigin (e.g. "https://trackasuwa.vercel.app") is used ONLY to decide
+  // targetOrigin (e.g. "https://www.trackasuwa.com") is used ONLY to decide
   // whether a link is "in-app" vs. "external" below. launchUrl (the
   // same origin + "/dashboard") is what actually loads first. The dashboard
   // is prepared for offline use; signed-out users are sent to login by the
