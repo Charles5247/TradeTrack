@@ -16,7 +16,7 @@ import { AccessGuard } from '@/components/shared/access-guard';
 import { StockReceivingReview } from '@/components/ai/stock-receiving-review';
 import { InvoiceOrderReview } from '@/components/ai/invoice-order-review';
 import { useOnlineStatus } from '@/hooks/use-online-status';
-import { parseImportFile } from '@/lib/imports/parse';
+import { readStockIntakeSpreadsheet } from '@/lib/imports/stock-intake-file';
 import type { ImportRow } from '@/lib/imports/preview';
 import type { Insight } from '@/lib/ai/types';
 import { useAuthStore } from '@/store';
@@ -118,6 +118,7 @@ function AssistantWorkspace({ scope }: { scope: StockReviewScope }) {
   const [inputSource, setInputSource] = useState<{ kind: 'csv' | 'xlsx'; text: string; file_name: string } | null>(null);
   const [status, setStatus] = useState<{
     stub: boolean;
+    providerAvailable?: boolean;
     channels: Record<'in_app' | 'email' | 'sms', boolean>;
     capabilities?: { inventoryPhoto: boolean; invoicePhoto: boolean; inventoryVoice: boolean; localPrices: boolean; priceWrites: boolean };
   } | null>(null); const [preferences, setPreferences] = useState({ in_app: false, email: false, sms: false });
@@ -243,7 +244,8 @@ function AssistantWorkspace({ scope }: { scope: StockReviewScope }) {
       setNotice('Your existing draft is open. Finish or close it before starting another delivery.');
       return;
     }
-    const result: { job: string; rows: ImportRow[] } = await call(body.action === 'inventory' && inputSource ? { ...body, source: inputSource } : body, scope);
+    const result: { job: string; rows: ImportRow[] } = await call(body.action === 'inventory' && inputSource
+      ? { action: 'inventory', source: inputSource } : body, scope);
     if (!sameAccount()) return;
     try {
       const saved = await createStockReview(scope, result.job, result.rows);
@@ -287,6 +289,8 @@ function AssistantWorkspace({ scope }: { scope: StockReviewScope }) {
     });
   };
   const serviceLocked = busy || !online || !status || !!statusError;
+  const providerUnavailable = status?.providerAvailable === false;
+  const insightsLocked = serviceLocked || providerUnavailable;
   const intakeLocked = serviceLocked || draftLoading || !!draftError || !!proposal;
   const photoSupported = status?.capabilities?.inventoryPhoto ?? (status?.stub === false);
   const voiceSupported = status?.capabilities?.inventoryVoice ?? (status?.stub === false);
@@ -304,14 +308,9 @@ function AssistantWorkspace({ scope }: { scope: StockReviewScope }) {
   </>;
 
   async function readSpreadsheet(file: File) {
-    const rows = await parseImportFile(file);
-    const headers = Array.from(new Set(rows.flatMap(Object.keys)));
-    const prepared = [headers.join('\t'), ...rows.map(row => headers.map(header =>
-      String(row[header] ?? '').replace(/[\t\r\n]/g, ' ')).join('\t'))].join('\n');
-    const csv = file.name.toLowerCase().endsWith('.csv');
-    const source = { kind: csv ? 'csv' as const : 'xlsx' as const, text: csv ? await file.text() : prepared, file_name: file.name };
+    const source = await readStockIntakeSpreadsheet(file);
     if (sameAccount()) {
-      setText(prepared);
+      setText(source.text);
       setInputSource(source);
     }
   }
@@ -371,7 +370,7 @@ function AssistantWorkspace({ scope }: { scope: StockReviewScope }) {
           </nav>
           <form className={styles.question} onSubmit={event => {
             event.preventDefault();
-            if (serviceLocked || !question.trim()) return;
+            if (insightsLocked || !question.trim()) return;
             navigate('insights');
             ask();
           }}>
@@ -379,7 +378,7 @@ function AssistantWorkspace({ scope }: { scope: StockReviewScope }) {
             <div>
               <input id="assistant-question" value={question} maxLength={2000} onChange={event => setQuestion(event.target.value)}
                 placeholder={copy('Why did my sales change this month?')} disabled={!online} />
-              <button type="submit" aria-label={copy('Ask about your business')} disabled={serviceLocked || !question.trim()}><ArrowRight aria-hidden="true" /></button>
+              <button type="submit" aria-label={copy('Ask about your business')} disabled={insightsLocked || !question.trim()}><ArrowRight aria-hidden="true" /></button>
             </div>
           </form>
         </section>
@@ -478,11 +477,12 @@ function AssistantWorkspace({ scope }: { scope: StockReviewScope }) {
             </details>}
             <div className={styles.intakeActions}>
               <p>{copy('Check your items before saving stock.')}</p>
-              <Button className={styles.primary} disabled={!text.trim()}
+              <Button className={styles.primary} disabled={!text.trim() || (providerUnavailable && !inputSource)}
                 onClick={() => prepare(() => ({ action: 'inventory', text }), inputSource?.file_name ?? copy('Pasted stock list'))}>
                 {copy('Prepare stock draft')}<ArrowRight aria-hidden="true" />
               </Button>
             </div>
+            {providerUnavailable && <p role="status">{copy('Spreadsheet intake is available. Text, photo and voice interpretation are temporarily unavailable.')}</p>}
             {status?.stub && <p>{copy('Preview mode supports text and spreadsheets. Photo and audio processing need a live provider.')}</p>}
           </fieldset>
           <aside className={styles.intakeAside}>
@@ -526,7 +526,7 @@ function AssistantWorkspace({ scope }: { scope: StockReviewScope }) {
 
       {screen === 'insights' && <div id="insights" className={styles.split}>
         <section className={styles.insights} aria-label={copy('Business insights')}>
-          <fieldset disabled={serviceLocked} className={styles.card}>
+          <fieldset disabled={insightsLocked} className={styles.card}>
             <legend className="sr-only">{copy('Ask for insights')}</legend>
             <label className={styles.field}>
               <span>{copy('Ask about your business')}</span>

@@ -63,6 +63,7 @@ export async function POST(request: Request) {
       case 'preview_selection':
         return Response.json(selectionSchema.parse(await rpc('preview_ai_stock_selection', {
           p_job_id: body.job, p_revision: body.revision, p_row_indices: body.row_indices, p_physical_received: body.physical_received,
+          p_delivery_reference: body.delivery_reference ?? null, p_distinct_delivery: body.distinct_delivery === true,
         })));
       case 'approve_selection':
         return Response.json(approvalSchema.parse(await rpc('approve_ai_stock_selection', {
@@ -87,6 +88,7 @@ function failure(cause: unknown) {
   const prefix = /^([A-Z][A-Z_]+):\s*/.exec(message);
   const code = prefix?.[1] || (message === 'Sign in required' ? 'UNAUTHENTICATED' : message === 'Permission denied' ? 'FORBIDDEN' : 'REVIEW_NOT_CONFIRMED');
   const status = code === 'UNAUTHENTICATED' ? 401 : ['FORBIDDEN', 'STOCK_REVIEW_FORBIDDEN'].includes(code) ? 403
-    : ['REVISION_CONFLICT', 'STOCK_REVIEW_CONFLICT', 'ACCOUNT_CHANGED'].includes(code) ? 409 : code === 'STOCK_REVIEW_SETUP_REQUIRED' ? 503 : 400;
+    : ['REVISION_CONFLICT', 'STOCK_REVIEW_CONFLICT', 'ACCOUNT_CHANGED', 'DELIVERY_ALREADY_RECEIVED', 'DELIVERY_REFERENCE_REQUIRED',
+      'DELIVERY_REFERENCE_CHANGED'].includes(code) ? 409 : code === 'STOCK_REVIEW_SETUP_REQUIRED' ? 503 : 400;
   return Response.json({ code, error: prefix ? message.slice(prefix[0].length) : message }, { status });
 }

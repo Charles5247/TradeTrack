@@ -1104,7 +1104,7 @@ export type Database = {
       complete_ai_delivery: { Args: { delivery: string; succeeded: boolean }; Returns: undefined };
       attach_ai_stock_source: { Args: { p_job_id: string; p_kind: string; p_content: string; p_metadata: Record<string, unknown> }; Returns: unknown };
       save_ai_stock_review: { Args: { p_job_id: string; p_expected_revision: number | null; p_rows: unknown }; Returns: unknown };
-      preview_ai_stock_selection: { Args: { p_job_id: string; p_revision: number; p_row_indices: number[]; p_physical_received: boolean }; Returns: unknown };
+      preview_ai_stock_selection: { Args: { p_job_id: string; p_revision: number; p_row_indices: number[]; p_physical_received: boolean; p_delivery_reference?: string | null; p_distinct_delivery?: boolean }; Returns: unknown };
       approve_ai_stock_selection: { Args: { p_job_id: string; p_selection_id: string; p_revision: number; p_review_digest: string }; Returns: unknown };
       execute_ai_stock_selection_row: { Args: { p_job_id: string; p_approval_id: string; p_row_index: number }; Returns: unknown };
       get_ai_stock_review: { Args: { p_job_id?: string | null }; Returns: unknown };

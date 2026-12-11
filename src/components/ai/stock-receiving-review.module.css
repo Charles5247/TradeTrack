@@ -223,6 +223,61 @@
   gap: 13px;
 }
 
+.pagination,
+.rowSummary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  color: var(--muted-foreground);
+  font-size: 0.84rem;
+}
+
+.pagination {
+  justify-content: space-between;
+  padding-block: 6px;
+}
+
+.rowSummary {
+  padding-block: 10px;
+}
+
+.reviewSearch {
+  display: grid;
+  gap: 6px;
+  margin-block: 4px 10px;
+  font-weight: 550;
+}
+
+.reviewSearch small {
+  color: var(--muted-foreground);
+  font-weight: 400;
+}
+
+.duplicateLines {
+  display: grid;
+  gap: 12px;
+  margin-block: 12px;
+}
+
+.duplicateLines > div {
+  padding: 12px;
+  border: 1px solid var(--review-line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.duplicateLines p {
+  margin-block-start: 4px;
+  color: var(--muted-foreground);
+}
+
+.pagination button,
+.reviewSearch input,
+.reviewAction button {
+  min-height: 44px;
+}
+
 .toolbar,
 .filters,
 .controls,
@@ -926,7 +981,7 @@
 
   .itemFields,
   .matchFields {
-    gap: 10px 8px;
+    gap: 12px;
   }
 
   .matchFields :is(input, select) {
@@ -977,7 +1032,8 @@
     max-width: 100%;
   }
 
-  .matchFields {
+  .matchFields,
+  .itemFields {
     grid-template-columns: minmax(0, 1fr);
   }
 
