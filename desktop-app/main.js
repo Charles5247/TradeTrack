@@ -21,9 +21,11 @@ const https = require("https");
 const http = require("http");
 const { getAppUrl, getLaunchUrl, getVersionCheckUrl } = require("./config");
 const { buildMenu } = require("./menu");
+const { validateUpdate, downloadVerifiedInstaller } = require("./update-installer");
 
 const APP_VERSION = app.getVersion();
 let mainWindow = null;
+let updateInProgress = false;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -105,17 +107,21 @@ function checkForUpdates(showUpToDateDialog = false) {
       try {
         const payload = JSON.parse(body);
         const latest = payload?.latest?.windows?.version;
-        const downloadUrl = payload?.latest?.windows?.download_url;
+        const update = payload?.latest?.windows;
+        const downloadUrl = update?.download_url;
+        const canInstall = Boolean(validateUpdate(update));
         if (latest && isNewerVersion(latest, APP_VERSION)) {
           dialog
             .showMessageBox(mainWindow, {
               type: "info",
               title: "Update available",
               message: `TracKasuwa ${latest} is available (you have ${APP_VERSION}).`,
-              buttons: downloadUrl ? ["Download", "Later"] : ["OK"],
+              buttons: canInstall ? ["Update now", "Later"] : downloadUrl ? ["Download", "Later"] : ["OK"],
             })
             .then((result) => {
-              if (downloadUrl && result.response === 0) {
+              if (canInstall && result.response === 0) {
+                installUpdate(update);
+              } else if (downloadUrl && result.response === 0) {
                 shell.openExternal(downloadUrl);
               }
             });
@@ -149,6 +155,61 @@ function checkForUpdates(showUpToDateDialog = false) {
   });
 }
 
+async function installUpdate(update) {
+  if (updateInProgress) return { status: "unavailable", message: "An update is already downloading." };
+  if (!isNewerVersion(update?.version || "", APP_VERSION) || !validateUpdate(update)) {
+    return { status: "unavailable", message: "A verified installer is not available yet." };
+  }
+  const confirmation = await dialog.showMessageBox(mainWindow, {
+    type: "question",
+    title: "Install TracKasuwa update",
+    message: `Download and open TracKasuwa ${update.version}?`,
+    detail: "The app will close after the installer opens. Your saved offline data stays on this device. Sync pending sales before changing the app's domain.",
+    buttons: ["Update now", "Cancel"],
+    defaultId: 1,
+    cancelId: 1,
+  });
+  if (confirmation.response !== 0) return { status: "unavailable", message: "Update cancelled." };
+  updateInProgress = true;
+  try {
+    const installer = await downloadVerifiedInstaller(update);
+    const error = await shell.openPath(installer);
+    if (error) throw new Error(error);
+    app.quit();
+    return { status: "started" };
+  } catch (error) {
+    console.warn("[TracKasuwa Desktop] Verified update failed:", error);
+    dialog.showErrorBox("Update failed", "The installer could not be verified or opened. Your current app and offline data are unchanged.");
+    return { status: "failed", message: "The installer could not be verified or opened." };
+  } finally {
+    updateInProgress = false;
+  }
+}
+
+function fetchUpdateMetadata() {
+  return new Promise((resolve, reject) => {
+    const url = getVersionCheckUrl();
+    if (!url.startsWith("https://")) return reject(new Error("Update feed must use HTTPS"));
+    const request = https.get(url, { timeout: 8000 }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        return reject(new Error(`Update feed returned HTTP ${response.statusCode}`));
+      }
+      let body = "";
+      response.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 65536) response.destroy(new Error("Update feed exceeds size limit"));
+      });
+      response.on("error", reject);
+      response.on("end", () => {
+        try { resolve(JSON.parse(body).latest?.windows); } catch (error) { reject(error); }
+      });
+    });
+    request.on("timeout", () => request.destroy(new Error("Update feed timed out")));
+    request.on("error", reject);
+  });
+}
+
 function isNewerVersion(remote, local) {
   const r = remote.split(".").map(Number);
   const l = local.split(".").map(Number);
@@ -163,6 +224,10 @@ function isNewerVersion(remote, local) {
 
 ipcMain.handle("app:get-version", () => APP_VERSION);
 ipcMain.handle("app:check-for-updates", () => checkForUpdates(true));
+ipcMain.handle("app:install-update", async () => {
+  try { return await installUpdate(await fetchUpdateMetadata()); }
+  catch { return { status: "failed", message: "Could not check for a verified update." }; }
+});
 
 app.whenReady().then(() => {
   createWindow();

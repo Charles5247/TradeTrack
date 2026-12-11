@@ -32,6 +32,15 @@ import { useAuthStore } from '@/store';
 
 type ProductFormData = z.infer<typeof productSchema>;
 
+function automaticProductCode(id: string): string {
+  const hex = id.replace(/-/gu, '');
+  if (!/^[0-9a-f]{32}$/iu.test(hex)) return `AUTO-${id}`;
+  const bytes = Array.from({ length: 16 }, (_, index) =>
+    String.fromCharCode(Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16)),
+  ).join('');
+  return `AUTO-${btoa(bytes).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '')}`;
+}
+
 interface ProductFormProps {
   product?: Product | null;
   categories: Array<{ id: string; name: string }>;
@@ -231,6 +240,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         }
       }
 
+      const id = product?.id || generateId();
       const payload = {
         stock_unit: data.stock_unit,
         variant_size: data.variant_size || null,
@@ -239,7 +249,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         name: data.name,
         make: data.make || null,
         description: data.description || null,
-        sku: data.sku?.trim() || product?.sku || `AUTO-${generateId()}`,
+        sku: data.sku?.trim() || product?.sku || automaticProductCode(id),
         units_per_pack: data.units_per_pack,
         barcode: data.barcode || null,
         selling_price: data.selling_price,
@@ -252,7 +262,6 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         image_url: imageUrl || null,
       };
 
-      const id = product?.id || generateId();
       const retireMissingPhoto = async () => {
         if (!product || product.image_url === imageUrl) return;
         const db = await getDB();

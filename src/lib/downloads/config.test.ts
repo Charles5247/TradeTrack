@@ -80,4 +80,18 @@ describe('installer configuration', () => {
     vi.stubEnv('NEXT_PUBLIC_WINDOWS_EXE_URL', undefined);
     expect((await getDownloadInfo()).latest.windows.download_url).toBe('https://github.com/org/old/releases/download/v1/old.exe');
   });
+
+  it('publishes a Windows installer digest only for the matching Track Kasuwa release', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 200 })));
+    vi.stubEnv('TracKasuwa_WINDOWS_LATEST_VERSION', '1.0.3');
+    vi.stubEnv('TracKasuwa_WINDOWS_SHA256', 'a'.repeat(64));
+    vi.stubEnv('NEXT_PUBLIC_WINDOWS_EXE_URL', 'https://github.com/Charles5247/TradeTrack/releases/download/v1.0.3/TracKasuwa-Setup-1.0.3.exe');
+    expect((await getDownloadInfo()).latest.windows.sha256).toBe('a'.repeat(64));
+
+    vi.stubEnv('NEXT_PUBLIC_WINDOWS_EXE_URL', 'https://github.com/elsewhere/repo/releases/download/v1.0.3/TracKasuwa-Setup-1.0.3.exe');
+    expect((await getDownloadInfo()).latest.windows.sha256).toBeNull();
+    vi.stubEnv('NEXT_PUBLIC_WINDOWS_EXE_URL', 'https://github.com/Charles5247/TradeTrack/releases/download/v1.0.3/TracKasuwa-Setup-1.0.3.exe');
+    vi.stubEnv('TracKasuwa_WINDOWS_SHA256', 'invalid');
+    expect((await getDownloadInfo()).latest.windows.sha256).toBeNull();
+  });
 });

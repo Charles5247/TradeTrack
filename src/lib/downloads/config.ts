@@ -51,6 +51,8 @@ async function verifyReleaseAsset(url: string | null, label: string): Promise<st
 }
 
 export async function getDownloadInfo() {
+  const windowsVersion = process.env.TracKasuwa_WINDOWS_LATEST_VERSION || null;
+  const configuredWindowsSha = process.env.TracKasuwa_WINDOWS_SHA256?.trim().toLowerCase();
   const configuredAndroidVersion = process.env.TracKasuwa_ANDROID_LATEST_VERSION || null;
   const configuredAndroidUrl = process.env.NEXT_PUBLIC_ANDROID_APK_URL ?? process.env.TracKasuwa_ANDROID_DOWNLOAD_URL;
   const configuredIsNewer = configuredAndroidVersion && !isNewerVersion(CURRENT_ANDROID_VERSION, configuredAndroidVersion);
@@ -82,9 +84,14 @@ export async function getDownloadInfo() {
         unknown_sources_help_url: safeHttpsUrl(process.env.TracKasuwa_ANDROID_UNKNOWN_SOURCES_HELP_URL),
       },
       windows: {
-        version: process.env.TracKasuwa_WINDOWS_LATEST_VERSION || null,
+        version: windowsVersion,
         file_size: process.env.TracKasuwa_WINDOWS_FILE_SIZE || null,
         download_url: windowsUrl,
+        sha256: windowsUrl && windowsVersion &&
+          windowsUrl === `https://github.com/Charles5247/TradeTrack/releases/download/v${windowsVersion}/TracKasuwa-Setup-${windowsVersion}.exe` &&
+          configuredWindowsSha && /^[a-f0-9]{64}$/.test(configuredWindowsSha)
+          ? configuredWindowsSha
+          : null,
       },
     },
   };

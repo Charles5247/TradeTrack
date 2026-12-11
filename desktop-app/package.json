@@ -27,6 +27,7 @@
       "main.js",
       "preload.js",
       "menu.js",
+      "update-installer.js",
       "config.js",
       "package.json",
       "assets/**/*"
