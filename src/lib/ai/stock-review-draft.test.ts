@@ -96,6 +96,24 @@ it('uses device compare-and-swap rather than overwriting corrections from a stal
   await saveStockReview(scope, first, [{ ...row(), quantity: '5' }]);
   await expect(saveStockReview(scope, first, [{ ...row(), quantity: '6' }])).rejects.toThrow('another tab');
 });
+it('keeps the local revision stable when a second reader sees the same saved account draft', async () => {
+  await saveServerStockReview(scope, await initialized());
+  const firstReader = (await loadStockReview(scope))!;
+  const secondReader = (await loadStockReview(scope))!;
+  expect(secondReader.revision).toBe(firstReader.revision);
+  const corrected = await saveStockReview(scope, firstReader, [{ ...row(), quantity: '8' }]);
+  expect(corrected.rows?.[0].quantity).toBe('8');
+});
+it('keeps device edits when the account revision changed without changing the saved rows', async () => {
+  const saved = await saveServerStockReview(scope, await initialized());
+  await saveStockReview(scope, saved, [{ ...row(), quantity: '8' }]);
+  snapshot.review!.revision = 2;
+  const reopened = (await loadStockReview(scope))!;
+  expect(reopened).toMatchObject({ serverRevision: 2, dirty: true, conflict: false });
+  expect(reopened.rows?.[0].quantity).toBe('8');
+  const synced = await saveServerStockReview(scope, reopened);
+  expect(synced).toMatchObject({ serverRevision: 3, dirty: false });
+});
 it('persists corrected nullable draft fields on the server without receiving stock', async () => {
   const draft = await initialized();
   const changed = await saveStockReview(scope, draft, [{ ...row(), unitCost: '', warehouseId: '', productId: '', quantity: '' }]);
@@ -110,8 +128,10 @@ it('reopens corrected account rows on a second device and retains genuine origin
   account.namespace = `second-device-${crypto.randomUUID()}`;
   const reopened = await loadStockReview(scope);
   expect(reopened?.job).toBe(job); expect(reopened?.source?.text).toContain('Rice,4,150');
+  const reads = fetchMock.mock.calls.length;
   const ready = await initializeStockReviewRows(scope, reopened!, [row()]);
   expect(ready.rows?.[0].quantity).toBe('9'); expect(ready.serverRevision).toBe(2);
+  expect(fetchMock.mock.calls).toHaveLength(reads);
   expect(saved.serverRevision).toBe(1); expect(bodies().some(body => body.action === 'execute_reviewed')).toBe(false);
 });
 it('preserves offline corrections when the server revision changed and discards only after explicit choice', async () => {
@@ -168,6 +188,16 @@ it('keeps a lost approval unknown when no matching server ledger is available', 
   const restored = await loadStockReview(scope);
   expect(restored?.pendingApproval?.selection_id).toBe(selection.selection_id);
   await expect(clearStockReview(scope, restored!)).rejects.toThrow('unconfirmed');
+});
+it('reopens a draft when the server declines a delivery collision before approval', async () => {
+  const current = await reviewed();
+  fetchMock.mockResolvedValueOnce(response({ error: 'Check the earlier delivery.', code: 'DELIVERY_DISTINCT_CONFIRMATION_REQUIRED' }, 400));
+  await expect(approveStockSelection(scope, current)).rejects.toThrow('Check the earlier delivery');
+  const restored = await loadStockReview(scope);
+  expect(restored?.pendingApproval).toBeUndefined();
+  expect(restored?.selection).toBeUndefined();
+  expect(restored?.rows?.[0].state).toBe('draft');
+  expect(bodies().some(body => body.action === 'execute_reviewed')).toBe(false);
 });
 it.each([1, 2])('uses historical operation evidence to resolve an old unknown approval after another device approves revision %i', async revision => {
   const current = await reviewed(); const normal = fetchMock.getMockImplementation()!;

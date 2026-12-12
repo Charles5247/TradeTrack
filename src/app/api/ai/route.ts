@@ -7,9 +7,11 @@ import { periodComparison, recentAnalysis } from '@/lib/ai/analysis';
 import { z } from 'zod';
 import { assertExpectedAccount } from '@/lib/auth/expected-account';
 import type { Database } from '@/lib/supabase/types';
+import { prepareStockSpreadsheet } from '@/lib/ai/stock-spreadsheet';
+import { stockSpreadsheetTextLimit } from '@/lib/imports/stock-intake-file';
 
 const intakeSourceSchema = z.object({
-  kind: z.enum(['text', 'csv', 'xlsx']), text: z.string().max(200000), file_name: z.string().max(255).optional(),
+  kind: z.enum(['text', 'csv', 'xlsx']), text: z.string().min(1).max(stockSpreadsheetTextLimit), file_name: z.string().max(255).optional(),
 }).strict();
 type ActionFunction = 'reserve_ai_job' | 'finish_ai_job' | 'approve_ai_job'
   | 'set_ai_preferences' | 'reserve_ai_delivery' | 'complete_ai_delivery' | 'attach_ai_stock_source';
@@ -39,15 +41,17 @@ export async function GET() {
     const { db, org, profile } = await context();
     const { data, error } = await db.from('ai_preferences').select('in_app,email,sms').eq('organization_id', org).eq('user_id', profile.id).maybeSingle();
     if (error) throw error;
-    const provider = getAIProvider();
+    let provider: ReturnType<typeof getAIProvider> | undefined;
+    try { provider = getAIProvider(); }
+    catch { /* File intake with recognized headers remains available. */ }
     return Response.json({
       preferences: data || { in_app: false, email: false, sms: false },
       channels: { in_app: true, email: deliveryAdapter('email').enabled, sms: deliveryAdapter('sms').enabled },
-      provider: provider.name, stub: provider.stub,
+      provider: provider?.name ?? 'unavailable', providerAvailable: !!provider, stub: provider?.stub ?? false,
       capabilities: {
-        inventoryPhoto: typeof provider.mapInventoryImage === 'function',
-        invoicePhoto: typeof provider.mapInvoiceImage === 'function',
-        inventoryVoice: typeof provider.transcribeInventoryAudio === 'function',
+        inventoryPhoto: typeof provider?.mapInventoryImage === 'function',
+        invoicePhoto: typeof provider?.mapInvoiceImage === 'function',
+        inventoryVoice: typeof provider?.transcribeInventoryAudio === 'function',
         localPrices: isLocalPriceSearchEnabled(),
         priceWrites: process.env.AI_PRICE_WRITES_ENABLED === 'true',
       },
@@ -86,25 +90,34 @@ export async function POST(request: Request) {
       return Response.json({ delivered: true });
     }
     if (!['inventory','inventory_image','invoice_image','inventory_audio','insights'].includes(body.action)) throw new Error('Unknown assistant action.');
-    if (body.action === 'inventory' && (typeof body.text !== 'string' || !body.text.trim() || body.text.length > 200000)) throw new Error('Paste between 1 and 200,000 characters of product data.');
     if (['inventory_image','invoice_image'].includes(body.action) && (typeof body.image !== 'string' || !/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(body.image) || body.image.length > 3_000_000)) throw new Error('Choose a JPEG, PNG or WebP photo under 2 MB.');
     if (body.action === 'inventory_audio' && (typeof body.audio !== 'string' || body.audio.length > 3_000_000)) throw new Error('Choose a voice recording under 2 MB.');
     if (body.question !== undefined && (typeof body.question !== 'string' || body.question.length > 2000)) throw new Error('Keep your business question under 2,000 characters.');
     const suppliedSource = body.action === 'inventory' && body.source !== undefined ? intakeSourceSchema.parse(body.source) : null;
-    const provider = getAIProvider();
+    const inventoryText = suppliedSource?.text ?? body.text;
+    const spreadsheet = suppliedSource && suppliedSource.kind !== 'text' ? prepareStockSpreadsheet(suppliedSource.kind, suppliedSource.text) : null;
+    if (body.action === 'inventory' && !spreadsheet
+      && (typeof inventoryText !== 'string' || !inventoryText.trim() || inventoryText.length > stockSpreadsheetTextLimit))
+      throw new Error('Paste between 1 and 200,000 characters of product data.');
+    const deterministicRows = spreadsheet && 'rows' in spreadsheet ? spreadsheet.rows : null;
+    const provider = deterministicRows ? null : getAIProvider();
     const job = z.string().parse(await rpc('reserve_ai_job', { job_kind: body.action === 'insights' ? 'insights' : 'inventory' }));
     try {
       if (body.action !== 'insights') {
         const kind = body.action === 'inventory' ? suppliedSource?.kind || 'text'
           : body.action === 'inventory_audio' ? 'audio' : 'image';
-        const content = body.action === 'inventory' ? suppliedSource?.text ?? body.text
+        const content = body.action === 'inventory' ? inventoryText
           : body.action === 'inventory_audio' ? body.audio : body.image;
         await rpc('attach_ai_stock_source', { p_job_id: job, p_kind: kind, p_content: content,
           p_metadata: { purpose: body.action === 'invoice_image' ? 'po_compare' : 'stock_intake',
             ...(suppliedSource?.file_name ? { file_name: suppliedSource.file_name } : {}) } });
       }
       let output;
-      if (body.action === 'invoice_image') {
+      if (deterministicRows) {
+        output = { rows: deterministicRows, stub: false };
+      } else if (!provider) {
+        throw new Error('Assistant provider unavailable.');
+      } else if (body.action === 'invoice_image') {
         if (!provider.mapInvoiceImage) throw new Error('Invoice extraction requires a configured live AI provider.');
         output = { rows: await provider.mapInvoiceImage(body.image), source: 'invoice', stub: false };
       } else if (body.action === 'inventory_image') {
@@ -116,8 +129,11 @@ export async function POST(request: Request) {
         output = { rows: await provider.mapInventory(transcript), transcript, stub: false };
       } else if (body.action === 'inventory') {
         // Product-only input: remove recognizable contact details before any provider call.
-        const text = body.text.replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[email removed]').replace(/\+\d[\d ()-]{8,}\d/g, '[phone removed]');
-        output = { rows: await provider.mapInventory(text), stub: provider.stub };
+        const fallback = spreadsheet && 'providerText' in spreadsheet ? spreadsheet : null;
+        const input = fallback?.providerText ?? inventoryText;
+        const text = input.replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[email removed]').replace(/\+\d[\d ()-]{8,}\d/g, '[phone removed]');
+        const rows = await provider.mapInventory(text);
+        output = { rows: fallback ? fallback.validateProviderRows(rows) : rows, stub: provider.stub };
       } else {
         const read = async (table: 'products' | 'inventory' | 'sales' | 'financial_reversals', columns: string) => {
           const rows: unknown[] = [];

@@ -6,6 +6,9 @@ vi.mock('@/lib/ai/local-price', () => ({ isLocalPriceSearchEnabled: () => false 
 vi.mock('@/lib/ai/delivery', () => ({ deliveryAdapter: mock.adapter }));
 import { GET, POST } from '@/app/api/ai/route';
 import { PLAN_ORDER } from '../entitlement';
+import { readStockIntakeSpreadsheet } from '@/lib/imports/stock-intake-file';
+import type { ImportRow } from '@/lib/imports/preview';
+import * as XLSX from 'xlsx';
 beforeEach(() => {
   vi.resetAllMocks();
   mock.context.mockResolvedValue({ db: { rpc: mock.rpc, from: mock.from }, org: 'own-org', profile: { id: 'own-user', email: 'owner@example.test' } });
@@ -60,6 +63,99 @@ it('retains original CSV text separately from prepared provider input', async ()
   expect(response.status).toBe(200);
   expect(mock.rpc).toHaveBeenCalledWith('attach_ai_stock_source', { p_job_id: 'job-1', p_kind: 'csv',
     p_content: 'name,quantity\n"Rice",4', p_metadata: { purpose: 'stock_intake', file_name: 'stock.csv' } });
+});
+
+it('returns the entitled assistant status when the model is unavailable', async () => {
+  mock.from.mockReturnValue({ select: () => ({ eq: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null }) }) }) }) });
+  mock.provider.mockImplementation(() => { throw new Error('private provider configuration'); });
+  const response = await GET();
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    provider: 'unavailable', providerAvailable: false, stub: false,
+    capabilities: { inventoryPhoto: false, inventoryVoice: false, invoicePhoto: false },
+  });
+});
+
+it.each([128, 256])('keeps all %i labelled CSV rows and bypasses Gemini', async count => {
+  mock.provider.mockImplementation(() => { throw new Error('Unavailable'); });
+  const source = ['Product name,SKU,Barcode,Quantity,Unit cost,Selling price,Unit',
+    ...Array.from({ length: count }, (_, index) => `"Supplier, item ${index}",SKU-${index},0000${index},4,190.15,250,carton`),
+  ].join('\r\n');
+  const response = await POST(request({ action: 'inventory', text: 'Ignored stale input', source: { kind: 'csv', text: source, file_name: 'stock.csv' } }));
+  expect(response.status).toBe(200);
+  const draft = await response.json() as { rows: ImportRow[] };
+  expect(draft.rows).toHaveLength(count);
+  expect(draft.rows[0]).toMatchObject({ name: 'Supplier, item 0', sku: 'SKU-0', barcode: '00000', source_reference: 'CSV line 2', cost_price: '190.15', opening_stock: '4', stock_unit: 'carton' });
+  expect(draft.rows.at(-1)).toMatchObject({ name: `Supplier, item ${count - 1}`, source_reference: `CSV line ${count + 1}` });
+  expect(mock.provider).not.toHaveBeenCalled();
+  expect(mock.rpc).toHaveBeenCalledWith('finish_ai_job', { job: 'job-1', output: { rows: draft.rows, stub: false }, failed: false });
+  expect(mock.rpc.mock.calls.map(([name]) => name)).toEqual(['verify_business_subscription', 'reserve_ai_job', 'attach_ai_stock_source', 'finish_ai_job']);
+});
+
+it.each([128, 256])('keeps %i Excel row numbers, leading zero identifiers and raw numeric precision', async count => {
+  const book = XLSX.utils.book_new();
+  const sheet = XLSX.utils.aoa_to_sheet([]);
+  XLSX.utils.sheet_add_aoa(sheet, [['Name', 'SKU', 'Quantity', 'Unit cost', 'Unit'],
+    ['Fish\nPremium', 45, 6, 19.141, 'bag'], [],
+    ...Array.from({ length: count - 1 }, (_, index) => [`Item ${index + 1}`, `SKU-${index + 1}`, 4, 12.5, 'bag']),
+  ], { origin: 'A3' });
+  sheet.B4.z = '0000';
+  sheet.D4.z = '0.00';
+  XLSX.utils.book_append_sheet(book, sheet, 'Stock');
+  const bytes = XLSX.write(book, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+  const source = await readStockIntakeSpreadsheet(new File([bytes], 'stock.xlsx'));
+  const response = await POST(request({ action: 'inventory', source }));
+  expect(response.status).toBe(200);
+  const { rows } = await response.json() as { rows: ImportRow[] };
+  expect(rows).toHaveLength(count);
+  expect(rows[0]).toMatchObject({ name: 'Fish Premium', sku: '0045', cost_price: '', source_reference: 'Worksheet row 4' });
+  expect(rows[1]).toMatchObject({ name: 'Item 1', opening_stock: '4', cost_price: '12.5', source_reference: 'Worksheet row 6' });
+  expect(rows.at(-1)).toMatchObject({ name: `Item ${count - 1}`, source_reference: `Worksheet row ${count + 4}` });
+  expect(mock.provider).not.toHaveBeenCalled();
+  expect(mock.rpc).toHaveBeenCalledWith('attach_ai_stock_source', expect.objectContaining({ p_kind: 'xlsx', p_content: source.text }));
+});
+
+it('holds a duplicate header before reserving any draft or sending data to Gemini', async () => {
+  const response = await POST(request({ action: 'inventory', source: { kind: 'csv', text: 'Name,Qty,Quantity\nRice,6,2' } }));
+  expect(response.status).toBe(400);
+  expect((await response.json()).error).toContain('more than one column');
+  expect(mock.rpc).toHaveBeenCalledOnce();
+  expect(mock.provider).not.toHaveBeenCalled();
+});
+
+it('refuses a fallback that loses original rows, even with an otherwise good extraction', async () => {
+  const mapInventory = vi.fn().mockResolvedValue([{ name: 'Rice', opening_stock: '4', source_reference: 'CSV line 2' }]);
+  mock.provider.mockReturnValue({ stub: false, mapInventory });
+  const response = await POST(request({ action: 'inventory', source: { kind: 'csv', text: 'Description,Quantity\nRice,4\nBeans,2' } }));
+  expect(response.status).toBe(400);
+  expect((await response.json()).error).toContain('verify every spreadsheet row');
+  expect(mock.rpc).toHaveBeenLastCalledWith('finish_ai_job', { job: 'job-1', output: { error: 'Generation failed' }, failed: true });
+});
+
+it('uses fallback suggestions only for source-backed identifiers and preserves the quantity in its labelled column', async () => {
+  const mapInventory = vi.fn().mockResolvedValue([
+    { name: 'Invented', opening_stock: '10', cost_price: '100', source_reference: 'CSV line 4' },
+    { name: 'Rice', sku: '4', opening_stock: '200', cost_price: '200', source_reference: 'CSV line 2' },
+  ]);
+  mock.provider.mockReturnValue({ stub: false, mapInventory });
+  const response = await POST(request({ action: 'inventory',
+    source: { kind: 'csv', text: 'Description;Quantity;Line total\r\nRice;4;200\r\n\r\nBeans;2;100' } }));
+  expect(response.status).toBe(200);
+  const { rows } = await response.json() as { rows: ImportRow[] };
+  expect(rows).toMatchObject([
+    { name: 'Rice', sku: '', opening_stock: '4', cost_price: '', source_reference: 'CSV line 2' },
+    { name: '', opening_stock: '2', cost_price: '', source_reference: 'CSV line 4' },
+  ]);
+  expect(mapInventory).toHaveBeenCalledOnce();
+});
+
+it('rejects large unknown-header sheets before reserving a draft', async () => {
+  const text = ['Description,Shipped', ...Array.from({ length: 41 }, () => 'Item,4')].join('\n');
+  const response = await POST(request({ action: 'inventory', source: { kind: 'csv', text } }));
+  expect(response.status).toBe(400);
+  expect((await response.json()).error).toContain('Product name and Quantity');
+  expect(mock.rpc).toHaveBeenCalledOnce();
+  expect(mock.provider).not.toHaveBeenCalled();
 });
 it('records provider failures without executing an import', async () => {
   mock.provider.mockReturnValue({ stub: true, mapInventory: vi.fn().mockRejectedValue(new Error('Unavailable')) });
