@@ -1220,6 +1220,11 @@ function POSPageInner() {
               <p className="truncate text-xs text-muted-foreground">{t.pos.cart} · {cart.items.reduce((n, item) => n + item.quantity, 0)}</p>
               <p className="tt-mono tt-tabular text-base font-bold">{formatCurrency(total)}</p>
             </div>
+            {parkedCarts.length > 0 && (
+              <Button type="button" variant="outline" className="min-h-12 shrink-0 px-2 text-xs" aria-controls="pos-cart" aria-label={`${copy('Saved shopping lists')} (${parkedCarts.length})`} onClick={() => setMobileCartOpen(true)}>
+                {copy('Saved')} ({parkedCarts.length})
+              </Button>
+            )}
             <Button
               ref={cartOpenButtonRef}
               className="min-h-12 min-w-32"
