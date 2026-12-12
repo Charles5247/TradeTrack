@@ -13,6 +13,8 @@ export interface StockReceipt {
   quantity: number;
   unit_cost: number;
   notes?: string;
+  expiry_date?: string;
+  batch_number?: string;
 }
 
 export async function receiveStockAtCost(receipt: StockReceipt, options?: { forceOffline?: boolean }) {
@@ -20,6 +22,16 @@ export async function receiveStockAtCost(receipt: StockReceipt, options?: { forc
     throw new Error('Enter a whole-number quantity greater than zero.');
   if (!Number.isFinite(receipt.unit_cost) || receipt.unit_cost < 0 || receipt.unit_cost > 9999999999.99)
     throw new Error('Enter a valid buying cost per unit.');
+  if (receipt.batch_number && !receipt.expiry_date)
+    throw new Error('Enter the expiry date for this batch.');
+  if (receipt.batch_number && receipt.batch_number.trim().length > 100)
+    throw new Error('Batch number must be 100 characters or fewer.');
+  if (receipt.expiry_date) {
+    const date = receipt.expiry_date;
+    const parsed = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00Z`) : null;
+    if (!parsed || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date)
+      throw new Error('Enter a valid full expiry date.');
+  }
   const id = receipt.receipt_id || generateId();
   const args = {
     p_receipt_id: id,
@@ -28,7 +40,9 @@ export async function receiveStockAtCost(receipt: StockReceipt, options?: { forc
     p_quantity: receipt.quantity,
     p_unit_cost: receipt.unit_cost,
     p_notes: receipt.notes?.trim() || null,
+    ...(receipt.expiry_date ? { p_expiry_date: receipt.expiry_date, p_batch_number: receipt.batch_number?.trim() || null } : {}),
   };
+  const procedure = receipt.expiry_date ? 'receive_expiring_stock_at_cost' : 'receive_stock_at_cost';
   const saveOffline = async () => {
     await requireTransactionSubscription(receipt.organization_id);
     const db = await getDB();
@@ -68,7 +82,7 @@ export async function receiveStockAtCost(receipt: StockReceipt, options?: { forc
   if (options?.forceOffline || isOffline()) return saveOffline();
   try {
     const supabase = createClient();
-    const result = await withTimeout(Promise.resolve(supabase.rpc('receive_stock_at_cost', args)), 5000);
+    const result = await withTimeout(Promise.resolve(supabase.rpc(procedure, args)), 5000);
     if (result.error) {
       if (/fetch failed|failed to fetch/i.test(result.error.message)) return saveOffline();
       throw result.error;

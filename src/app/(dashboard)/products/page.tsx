@@ -147,6 +147,8 @@ function ProductsPageInner() {
   const [adjustWarehouse, setAdjustWarehouse] = useState('');
   const [adjustQuantity, setAdjustQuantity] = useState('');
   const [adjustBuyingCost, setAdjustBuyingCost] = useState('');
+  const [adjustExpiryDate, setAdjustExpiryDate] = useState('');
+  const [adjustBatchNumber, setAdjustBatchNumber] = useState('');
   const [adjustReason, setAdjustReason] = useState('');
 
   const { data: products = [], isLoading, error: pageError, refetch: retryPage } = useQuery({
@@ -179,7 +181,7 @@ function ProductsPageInner() {
     enabled: Boolean(viewProduct?.id) && !isOffline(),
     queryFn: async () => {
       const { data, error } = await createClient().from('product_cost_history')
-        .select('id,created_at,received_quantity,unit_cost,previous_stock,previous_average_cost,new_average_cost,source_type,notes')
+        .select('*')
         .eq('product_id', viewProduct!.id).order('created_at', { ascending: false });
       if (error) throw error;
       return data || [];
@@ -202,14 +204,17 @@ function ProductsPageInner() {
     setAdjustWarehouse(stockRows(product)[0]?.warehouse_id || warehouses[0]?.id || '');
     setAdjustQuantity(String(stockRows(product)[0]?.quantity ?? 0)); setAdjustReason('Quantity updated from product page');
     setAdjustBuyingCost('');
+    setAdjustExpiryDate('');
+    setAdjustBatchNumber('');
   };
   const adjustMutation = useMutation({
     networkMode: 'always',
-    mutationFn: async (payload: Parameters<typeof adjustProductStock>[0] & { unit_cost?: number }) =>
+    mutationFn: async (payload: Parameters<typeof adjustProductStock>[0] & { unit_cost?: number; expiry_date?: string; batch_number?: string }) =>
       payload.quantity_change > 0
         ? receiveStockAtCost({ organization_id: payload.organization_id, product_id: payload.product_id,
             warehouse_id: payload.warehouse_id, quantity: payload.quantity_change,
-            unit_cost: payload.unit_cost!, notes: payload.reason })
+            unit_cost: payload.unit_cost!, notes: payload.reason,
+            expiry_date: payload.expiry_date, batch_number: payload.batch_number })
         : adjustProductStock(payload),
     onSuccess: result => {
       void queryClient.invalidateQueries({ queryKey: ['products'] });
@@ -230,12 +235,16 @@ function ProductsPageInner() {
     if (change === 0) return setAdjustProduct(null);
     if (change > 0 && (!adjustBuyingCost.trim() || !Number.isFinite(Number(adjustBuyingCost)) || Number(adjustBuyingCost) < 0))
       return toast.error(copy('Enter the buying cost per unit for the added stock.'));
+    if (change > 0 && adjustBatchNumber.trim() && !adjustExpiryDate)
+      return toast.error(copy('Enter the expiry date for this batch.'));
     adjustMutation.mutate({
       organization_id: String(user.organization_id), user_id: user.id, product_id: adjustProduct.id,
       warehouse_id: adjustWarehouse, inventory_id: row?.id, current_quantity: row?.quantity ?? 0,
       min_stock_level: row?.min_stock_level ?? 5, quantity_change: change,
       reason: adjustReason.trim().length >= 3 ? adjustReason : 'Quantity updated from product page',
       unit_cost: change > 0 ? Number(adjustBuyingCost) : undefined,
+      expiry_date: change > 0 ? adjustExpiryDate || undefined : undefined,
+      batch_number: change > 0 ? adjustBatchNumber || undefined : undefined,
     });
   };
 
@@ -541,6 +550,7 @@ function ProductsPageInner() {
                     <div key={entry.id} className="border-t border-border pt-2 text-sm">
                       <div className="flex justify-between gap-2"><span>{formatDate(entry.created_at)} · {entry.source_type === 'purchase_order' ? copy('Purchase order') : copy('Stock purchase')}</span><span>{entry.received_quantity} {copy(viewProduct.stock_unit || 'piece')} × {formatUnitCost(entry.unit_cost)}</span></div>
                       <p className="text-xs text-muted-foreground">{copy('Average cost')}: {formatUnitCost(entry.previous_average_cost)} → {formatUnitCost(entry.new_average_cost)} · {copy('Previous stock')}: {entry.previous_stock}</p>
+                      {entry.expiry_date && <p className="text-xs font-medium">{copy('Delivery expiry')}: {entry.expiry_date}{entry.batch_number ? ` · ${entry.batch_number}` : ''}{entry.expiry_date < new Date().toISOString().slice(0, 10) ? ` · ${copy('Expired date')}` : ''}</p>}
                     </div>
                   ))}</div>}
               </div>
@@ -563,7 +573,7 @@ function ProductsPageInner() {
             <div className="space-y-2"><Label>{copy('Location')}</Label><Select value={adjustWarehouse} onValueChange={value => { setAdjustWarehouse(value); setAdjustQuantity(String(stockRows(adjustProduct).find(row => row.warehouse_id === value)?.quantity ?? 0)); }}><SelectTrigger><SelectValue placeholder={copy('Choose a location')} /></SelectTrigger><SelectContent>{warehouses.map(warehouse => <SelectItem key={warehouse.id} value={warehouse.id}>{warehouse.name}</SelectItem>)}</SelectContent></Select></div>
             <div className="space-y-2"><Label>New quantity (individual units)</Label><Input type="number" min="0" step="1" value={adjustQuantity} onChange={event => setAdjustQuantity(event.target.value)} /></div>
             {Number(adjustQuantity) > Number(stockRows(adjustProduct).find(row => row.warehouse_id === adjustWarehouse)?.quantity ?? 0) &&
-              <div className="space-y-2"><Label>{copy('Buying cost per unit for added stock')}</Label><Input type="number" min="0" step="0.01" value={adjustBuyingCost} onChange={event => setAdjustBuyingCost(event.target.value)} placeholder="0.00" /></div>}
+              <div className="space-y-2"><Label>{copy('Buying cost per unit for added stock')}</Label><Input type="number" min="0" step="0.01" value={adjustBuyingCost} onChange={event => setAdjustBuyingCost(event.target.value)} placeholder="0.00" /><Label htmlFor="product-stock-expiry">{copy('Expiry date for this delivery (optional)')}</Label><Input id="product-stock-expiry" type="date" value={adjustExpiryDate} onChange={event => setAdjustExpiryDate(event.target.value)} /><Label htmlFor="product-stock-batch">{copy('Batch or lot number (optional)')}</Label><Input id="product-stock-batch" maxLength={100} value={adjustBatchNumber} onChange={event => setAdjustBatchNumber(event.target.value)} /><p className="text-xs text-muted-foreground">{copy('This records the delivery expiry. Ordinary POS does not yet track how many items remain in each batch.')}</p></div>}
             <div className="space-y-2"><Label>Reason (optional)</Label><Textarea value={adjustReason} onChange={event => setAdjustReason(event.target.value)} /></div>
             <p className="text-sm text-muted-foreground">{copy('Current stock at this location: {count}', { count: stockRows(adjustProduct).find(row => row.warehouse_id === adjustWarehouse)?.quantity ?? 0 })}</p>
             <Button className="min-h-11 w-full" disabled={!adjustWarehouse || adjustQuantity === '' || adjustMutation.isPending} onClick={submitAdjustment}>Save quantity</Button>

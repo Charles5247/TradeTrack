@@ -46,7 +46,7 @@ export type Database = {
         Relationships: [];
       };
       product_cost_history: {
-        Row: { id: string; organization_id: string; product_id: string; warehouse_id: string; source_type: 'purchase_order' | 'stock_receipt'; source_id: string; purchase_order_id: string | null; purchase_order_item_id: string | null; previous_stock: number; received_quantity: number; unit_cost: number; previous_average_cost: number; new_average_cost: number; recorded_by: string; notes: string | null; created_at: string };
+        Row: { id: string; organization_id: string; product_id: string; warehouse_id: string; source_type: 'purchase_order' | 'stock_receipt'; source_id: string; purchase_order_id: string | null; purchase_order_item_id: string | null; previous_stock: number; received_quantity: number; unit_cost: number; previous_average_cost: number; new_average_cost: number; expiry_date: string | null; batch_number: string | null; recorded_by: string; notes: string | null; created_at: string };
         Insert: Record<string, never>;
         Update: Record<string, never>;
         Relationships: [];
@@ -1124,6 +1124,7 @@ export type Database = {
       };
       close_ai_stock_review: { Args: { p_job_id: string; p_expected_revision: number | null }; Returns: unknown };
       receive_stock_at_cost: { Args: { p_receipt_id: string; p_product_id: string; p_warehouse_id: string; p_quantity: number; p_unit_cost: number; p_notes?: string | null }; Returns: number };
+      receive_expiring_stock_at_cost: { Args: { p_receipt_id: string; p_product_id: string; p_warehouse_id: string; p_quantity: number; p_unit_cost: number; p_expiry_date: string; p_batch_number?: string | null; p_notes?: string | null }; Returns: number };
       create_warehouse_memo: { Args: { p_warehouse: string; p_direction: string; p_reference: string; p_items: Array<{ product_id: string; quantity: number }>; p_send?: boolean }; Returns: string };
       edit_warehouse_memo_draft: { Args: { p_memo: string; p_warehouse: string; p_direction: string; p_reference: string; p_items: Array<{ product_id: string; quantity: number }> }; Returns: void };
       send_warehouse_memo: { Args: { p_memo: string }; Returns: void };

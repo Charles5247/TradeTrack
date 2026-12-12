@@ -615,9 +615,11 @@ class SyncEngine {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const client = supabase as any;
     if (item.table_name === "stock_receipts") {
-      const result = await supabase.rpc("receive_stock_at_cost", item.payload as unknown as {
+      const procedure = item.payload.p_expiry_date ? "receive_expiring_stock_at_cost" : "receive_stock_at_cost";
+      const result = await supabase.rpc(procedure, item.payload as unknown as {
         p_receipt_id: string; p_product_id: string; p_warehouse_id: string;
         p_quantity: number; p_unit_cost: number; p_notes?: string | null;
+        p_expiry_date?: string; p_batch_number?: string | null;
       });
       if (!result.error) {
         const db = await getDB();
