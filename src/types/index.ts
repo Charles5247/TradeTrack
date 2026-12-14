@@ -47,6 +47,7 @@ export interface Organization {
   email?: string;
   currency: string;
   timezone: string;
+  settings?: Record<string, unknown>;
   subscription_plan_id?: string;
   subscription_status: "active" | "expired" | "trial" | "suspended";
   subscription_expires_at?: string;
@@ -366,7 +367,10 @@ export type NotificationType =
   | "trial_ending"
   | "trial_expired"
   | "subscription_expiry"
+  | "subscription_ending"
+  | "subscription_expired"
   | "subscription_changed"
+  | "monthly_greeting"
   | "sync_completed"
   | "sync_failed"
   | "app_update"

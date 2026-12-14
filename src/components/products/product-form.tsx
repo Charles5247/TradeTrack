@@ -32,6 +32,15 @@ import { useAuthStore } from '@/store';
 
 type ProductFormData = z.infer<typeof productSchema>;
 
+function automaticProductCode(id: string): string {
+  const hex = id.replace(/-/gu, '');
+  if (!/^[0-9a-f]{32}$/iu.test(hex)) return `AUTO-${id}`;
+  const bytes = Array.from({ length: 16 }, (_, index) =>
+    String.fromCharCode(Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16)),
+  ).join('');
+  return `AUTO-${btoa(bytes).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '')}`;
+}
+
 interface ProductFormProps {
   product?: Product | null;
   categories: Array<{ id: string; name: string }>;
@@ -231,6 +240,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         }
       }
 
+      const id = product?.id || generateId();
       const payload = {
         stock_unit: data.stock_unit,
         variant_size: data.variant_size || null,
@@ -239,7 +249,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         name: data.name,
         make: data.make || null,
         description: data.description || null,
-        sku: data.sku?.trim() || product?.sku || `AUTO-${generateId()}`,
+        sku: data.sku?.trim() || product?.sku || automaticProductCode(id),
         units_per_pack: data.units_per_pack,
         barcode: data.barcode || null,
         selling_price: data.selling_price,
@@ -252,7 +262,6 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         image_url: imageUrl || null,
       };
 
-      const id = product?.id || generateId();
       const retireMissingPhoto = async () => {
         if (!product || product.image_url === imageUrl) return;
         const db = await getDB();
@@ -510,8 +519,8 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         </div>
       </div>
 
-      <div><Label htmlFor="units_per_pack">Individual units per pack</Label><Input id="units_per_pack" type="number" min="1" step="1" {...register('units_per_pack')} error={errors.units_per_pack?.message} /><p className="text-xs text-muted-foreground">Enter 1 if this product is not sold in packs.</p></div>
-      <div><Label htmlFor="opening-quantity">{product ? 'Quantity at this location' : 'Opening quantity'} (individual units)</Label><Input id="opening-quantity" type="number" min="0" step="1" value={quantity} onChange={event => setQuantity(event.target.value)} /></div>
+      <div><Label htmlFor="units_per_pack">Number of {watch('stock_unit') || 'piece'} units in one full pack</Label><Input id="units_per_pack" type="number" min="1" step="1" {...register('units_per_pack')} error={errors.units_per_pack?.message} /><p className="text-xs text-muted-foreground">If you do not sell packs, enter 1.</p></div>
+      <div><Label htmlFor="opening-quantity">Stock you have {product ? 'at this location now' : 'to start with'} (in {watch('stock_unit') || 'piece'} units)</Label><Input id="opening-quantity" type="number" min="0" step="1" value={quantity} onChange={event => setQuantity(event.target.value)} /><p className="text-xs text-muted-foreground">Count everything, including what is inside packs. For now, enter a whole number.</p></div>
       {warehouses.length > 1 && <div><Label htmlFor="opening-location">Stock location</Label><select id="opening-location" className="min-h-11 w-full rounded-lg border border-input bg-background px-3" value={warehouseId} onChange={event => { setWarehouseId(event.target.value); setQuantity(String(stockRows.find(row => row.warehouse_id === event.target.value)?.quantity ?? 0)); }}>{warehouses.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></div>}
       <button type="button" className="text-sm font-medium text-primary underline" onClick={() => setShowMore(value => !value)}>{showMore ? 'Hide optional details' : 'More details (category, barcode, image)'}</button>
       <div className="flex gap-3 pt-2">

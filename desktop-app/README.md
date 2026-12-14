@@ -22,8 +22,10 @@ script.
 ## Files
 
 - `main.js` — Electron main process: creates the window, loads the
-  configured app URL, routes external links to the OS browser, polls
+  configured app URL, routes external links to the OS browser, and checks
   `GET /api/version` for updates.
+- `update-installer.js` — validates the project GitHub Release URL and
+  checks the installer SHA-256 digest before opening it.
 - `preload.js` — `contextBridge` API (`contextIsolation: true`,
   `nodeIntegration: false`) exposing `window.TracKasuwaDesktop`.
 - `config.js` — resolves the app URL (env var → config file → production
@@ -80,7 +82,7 @@ most permanent:
    the OS environment. Takes effect immediately, no rebuild needed.
 2. **`TracKasuwa-config.json` (no rebuild)** — drop a JSON file next
    to the installed executable (or in this directory during local
-   testing) containing `{ "appUrl": "https://TracKasuwa.com" }`. Lets
+   testing) containing `{ "appUrl": "https://www.trackasuwa.com" }`. Lets
    a reseller/IT admin repoint an already-installed copy without
    rebuilding or redistributing anything.
 3. **Rebuild with the constant changed (permanent default)** — edit
@@ -90,10 +92,10 @@ most permanent:
    npx electron-builder --win --x64 --publish never
    ```
 
-**Do not assume `TracKasuwa.com` is secured yet.** `DEFAULT_APP_URL`
-remains `https://trackasuwa.vercel.app` until told otherwise — this mechanism
-only makes the domain swappable, it does not perform any actual
-domain change.
+The default production origin is `https://www.trackasuwa.com`.
+Changing the origin gives the app a separate service worker and IndexedDB store.
+Before switching an existing installation, confirm its pending offline uploads
+have synced on the old origin; do not uninstall an app holding unsynced data.
 
 Whichever method is used, the shell always launches at `{domain}/dashboard`
 (see `DEFAULT_LAUNCH_PATH` / `getLaunchUrl()` in `config.js`), not the
@@ -111,10 +113,16 @@ external-link-vs-in-app-navigation check in `main.js`) is unaffected.
   publisher" warning on install. Add a certificate and configure
   `win.certificateFile` / `win.certificatePassword` (or a cloud signing
   provider) in `package.json` before wide distribution.
-- **Update checks only** — `checkForUpdates()` compares
-  `GET /api/version` against `app.getVersion()` but does not
-  download/install updates automatically; users must download and run
-  the new installer themselves.
+- **Verified in-app updates** — when `GET /api/version` supplies a newer
+  Windows version, a direct `TracKasuwa-Setup-{version}.exe` URL from the
+  `Charles5247/TradeTrack` GitHub Release, and a 64-character `sha256`
+  digest, the app offers **Update now**. It downloads the installer,
+  verifies the digest, opens it, and closes the old app. The merchant
+  completes the Windows installer prompts. Without a digest, the existing
+  manual download link remains available. Publish and configure the
+  checksum only after verifying the release asset. Updating in place
+  keeps the Electron session partition; changing domains still creates a
+  separate IndexedDB origin, so sync pending sales before that change.
 - **Windows only** — `package.json`'s `electron-builder` config only
   defines a `win` target (NSIS, x64). There is no macOS build; the
   public Download page must not claim one exists.

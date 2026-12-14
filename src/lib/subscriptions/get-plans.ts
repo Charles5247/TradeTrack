@@ -49,6 +49,7 @@
  */
 
 import type { Plan } from "@/components/subscriptions/plan-card";
+import { isPrivateAgreementPlan } from "./private-plan";
 
 /**
  * Loose, structural shape both the server (`@supabase/ssr` server
@@ -106,7 +107,7 @@ export async function getActiveSubscriptionPlans(
       return null;
     }
 
-    return data as unknown as Plan[];
+    return (data as unknown as Plan[]).filter((plan) => !isPrivateAgreementPlan(plan));
   } catch {
     return null;
   }

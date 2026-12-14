@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld("TracKasuwaDesktop", {
   platform: process.platform,
   getAppVersion: () => ipcRenderer.invoke("app:get-version"),
   checkForUpdates: () => ipcRenderer.invoke("app:check-for-updates"),
+  installUpdate: () => ipcRenderer.invoke("app:install-update"),
   onUpdateAvailable: (callback) => {
     ipcRenderer.on("app:update-available", (_event, payload) =>
       callback(payload),

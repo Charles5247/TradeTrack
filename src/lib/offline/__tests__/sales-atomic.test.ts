@@ -71,3 +71,12 @@ it('cannot use ordinary offline checkout to bypass batch-managed stock',async()=
   expect(await db.count('sync_queue')).toBe(0);
   expect((await db.get('inventory','stock')).quantity).toBe(10);
 });
+it('rejects an oversold cart without saving a receipt or queue entry',async()=>{
+  const db=await getDB();
+  await db.put('inventory',{id:'stock',organization_id:'org',product_id:'product',warehouse_id:'warehouse',quantity:3,updated_at:'2026-10-20T00:00:00Z'});
+  await expect(persistOfflineSale({...payload,items:[...payload.items,{...payload.items[0]}]})).rejects.toThrow('Not enough current stock');
+  expect(await db.count('sales')).toBe(0);
+  expect(await db.count('sale_items')).toBe(0);
+  expect(await db.count('sync_queue')).toBe(0);
+  expect((await db.get('inventory','stock')).quantity).toBe(3);
+});

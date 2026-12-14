@@ -41,6 +41,7 @@ beforeAll(async () => {
     INSERT INTO public.purchase_order_items VALUES ('${line}','${order}','${product}',10,0,150);
     SELECT set_config('test.uid','${owner}',false);`);
   await db.exec(readFileSync('supabase/migrations/20261108090000_purchase_cost_history.sql', 'utf8'));
+  await db.exec(readFileSync('supabase/migrations/20261212120000_stock_receipt_expiry.sql', 'utf8'));
 // Cold WASM/database startup can exceed 30 seconds on the supported 4 GB laptop.
 // Only fixture startup gets the larger budget; operation assertions are unchanged.
 }, 120000);
@@ -66,8 +67,23 @@ it('rejects cashier receipts and prevents cross-business history reads', async (
   await db.exec(`SELECT set_config('test.uid','${cashier}',false); SET ROLE authenticated;`);
   try {
     await expect(db.exec(`SELECT public.receive_stock_at_cost(uuid_generate_v4(),'${product}','${warehouse}',1,200,NULL)`)).rejects.toThrow('Only the business owner or manager');
+    await expect(db.exec(`SELECT public.receive_expiring_stock_at_cost(uuid_generate_v4(),'${product}','${warehouse}',1,200,'2027-04-30','LOT-1',NULL)`)).rejects.toThrow('Only the business owner or manager');
     expect((await db.query(`SELECT id FROM public.product_cost_history`)).rows).toHaveLength(0);
   } finally {
     await db.exec(`RESET ROLE; SELECT set_config('test.uid','${owner}',false);`);
   }
+});
+
+it('records expiry on the exact receipt, and never adds stock twice on retry', async () => {
+  const expiringReceipt = '70000000-0000-0000-0000-000000000002';
+  await db.exec(`SET ROLE authenticated; SELECT public.receive_expiring_stock_at_cost('${expiringReceipt}','${product}','${warehouse}',4,210,'2027-04-30','LOT-4','New delivery'); SELECT public.receive_expiring_stock_at_cost('${expiringReceipt}','${product}','${warehouse}',4,210,'2027-04-30','LOT-4','New delivery'); RESET ROLE;`);
+  expect((await db.query<{ expiry_date: string; batch_number: string }>(`SELECT expiry_date::text AS expiry_date,batch_number FROM public.product_cost_history WHERE source_id='${expiringReceipt}'`)).rows[0])
+    .toMatchObject({ expiry_date: '2027-04-30', batch_number: 'LOT-4' });
+  expect((await db.query<{ quantity: number }>(`SELECT quantity FROM public.inventory WHERE product_id='${product}'`)).rows[0].quantity).toBe(29);
+  await db.exec('SET ROLE authenticated;');
+  try {
+    await expect(db.exec(`SELECT public.receive_expiring_stock_at_cost('${expiringReceipt}','${product}','${warehouse}',4,210,'2027-05-30','LOT-4','New delivery')`))
+      .rejects.toThrow('different expiry details');
+  } finally { await db.exec('RESET ROLE;'); }
+  expect((await db.query<{ quantity: number }>(`SELECT quantity FROM public.inventory WHERE product_id='${product}'`)).rows[0].quantity).toBe(29);
 });

@@ -112,6 +112,14 @@ This applies to browser and installed-PWA clients on supported devices.
 It does not install new Windows `.exe` or Android `.apk` binaries; those
 remain on the native-shell update flow described above.
 
+The Windows shell can now download a newer installer from the app's update
+prompt. It only offers direct installation when `/api/version` includes a
+matching SHA-256 digest for the exact `Charles5247/TradeTrack` GitHub Release
+asset. Set `TracKasuwa_WINDOWS_SHA256` to the published EXE's 64-character
+SHA-256 value alongside the release URL and version. Without that digest the
+existing manual download remains available. Windows still asks the user to
+confirm installation; this does not silently replace the running app.
+
 ---
 
 ## Wiring up real installer downloads

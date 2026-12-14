@@ -13,6 +13,24 @@ type NoRel = { Relationships: [] };
 export type Database = {
   public: {
     Tables: {
+      merchant_optional_feature_usage: {
+        Row: { organization_id: string; feature_key: 'warehouseMemos' | 'warehouses' | 'transfers'; last_used_at: string; keep_visible: boolean };
+        Insert: { organization_id: string; feature_key: 'warehouseMemos' | 'warehouses' | 'transfers'; last_used_at?: string; keep_visible?: boolean };
+        Update: { last_used_at?: string; keep_visible?: boolean };
+        Relationships: [];
+      };
+      business_expenses: {
+        Row: { id: string; organization_id: string; recorded_by: string; incurred_at: string; amount: number; payment_source: 'cash' | 'transfer' | 'pos_terminal'; category: 'transport' | 'loading' | 'supplies' | 'utilities' | 'rent' | 'wages' | 'other'; description: string; created_at: string };
+        Insert: { id: string; organization_id: string; recorded_by: string; amount: number; payment_source: 'cash' | 'transfer' | 'pos_terminal'; category: 'transport' | 'loading' | 'supplies' | 'utilities' | 'rent' | 'wages' | 'other'; description: string; incurred_at?: string };
+        Update: Record<string, never>;
+        Relationships: [];
+      };
+      business_expense_voids: {
+        Row: { id: string; organization_id: string; expense_id: string; voided_by: string; reason: string; created_at: string };
+        Insert: { organization_id: string; expense_id: string; voided_by: string; reason: string };
+        Update: Record<string, never>;
+        Relationships: [];
+      };
       ai_jobs: {
         Row: { id: string; organization_id: string; user_id: string; kind: 'inventory' | 'insights'; result: unknown; status: 'pending' | 'ready' | 'failed'; approved_at: string | null; import_batch_id: string | null; created_at: string };
         Insert: Record<string, never>; Update: Record<string, never>; Relationships: [];
@@ -28,7 +46,7 @@ export type Database = {
         Relationships: [];
       };
       product_cost_history: {
-        Row: { id: string; organization_id: string; product_id: string; warehouse_id: string; source_type: 'purchase_order' | 'stock_receipt'; source_id: string; purchase_order_id: string | null; purchase_order_item_id: string | null; previous_stock: number; received_quantity: number; unit_cost: number; previous_average_cost: number; new_average_cost: number; recorded_by: string; notes: string | null; created_at: string };
+        Row: { id: string; organization_id: string; product_id: string; warehouse_id: string; source_type: 'purchase_order' | 'stock_receipt'; source_id: string; purchase_order_id: string | null; purchase_order_item_id: string | null; previous_stock: number; received_quantity: number; unit_cost: number; previous_average_cost: number; new_average_cost: number; expiry_date: string | null; batch_number: string | null; recorded_by: string; notes: string | null; created_at: string };
         Insert: Record<string, never>;
         Update: Record<string, never>;
         Relationships: [];
@@ -597,6 +615,7 @@ export type Database = {
           amount_paid: number;
           change_amount: number;
           payment_method: PaymentMethod;
+          payment_breakdown: { cash?: number; transfer?: number; pos_terminal?: number } | null;
           payment_status: "paid" | "partial" | "unpaid";
           status: "completed" | "pending" | "cancelled" | "refunded";
           notes: string | null;
@@ -627,6 +646,7 @@ export type Database = {
           amount_paid: number;
           change_amount?: number;
           payment_method: PaymentMethod;
+          payment_breakdown?: { cash?: number; transfer?: number; pos_terminal?: number } | null;
           payment_status?: "paid" | "partial" | "unpaid";
           status?: "completed" | "pending" | "cancelled" | "refunded";
           notes?: string | null;
@@ -1134,6 +1154,7 @@ export type Database = {
       [_ in never]: never;
     };
     Functions: {
+      restore_optional_menu_tools: { Args: Record<string, never>; Returns: void };
       verify_business_subscription: { Args: Record<string, never>; Returns: { organization_id: string; active: boolean; server_time: string; plan_id: string | null; trial_ends_at: string | null; valid_until: string | null } };
       reserve_ai_job: { Args: { job_kind: string }; Returns: string };
       finish_ai_job: { Args: { job: string; output: unknown; failed: boolean }; Returns: undefined };
@@ -1164,6 +1185,7 @@ export type Database = {
       close_ai_stock_review: { Args: { p_job_id: string; p_expected_revision: number | null }; Returns: unknown };
       purge_closed_ai_stock_sources: { Args: { p_retention_days?: number }; Returns: number };
       receive_stock_at_cost: { Args: { p_receipt_id: string; p_product_id: string; p_warehouse_id: string; p_quantity: number; p_unit_cost: number; p_notes?: string | null }; Returns: number };
+      receive_expiring_stock_at_cost: { Args: { p_receipt_id: string; p_product_id: string; p_warehouse_id: string; p_quantity: number; p_unit_cost: number; p_expiry_date: string; p_batch_number?: string | null; p_notes?: string | null }; Returns: number };
       create_warehouse_memo: { Args: { p_warehouse: string; p_direction: string; p_reference: string; p_items: Array<{ product_id: string; quantity: number }>; p_send?: boolean }; Returns: string };
       edit_warehouse_memo_draft: { Args: { p_memo: string; p_warehouse: string; p_direction: string; p_reference: string; p_items: Array<{ product_id: string; quantity: number }> }; Returns: void };
       send_warehouse_memo: { Args: { p_memo: string }; Returns: void };

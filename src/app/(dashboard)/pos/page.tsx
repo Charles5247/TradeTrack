@@ -3,7 +3,7 @@ import { TranslatedText } from '@/i18n/text';
 import { productVariantLabel } from '@/lib/industries';
 
 
-import React, { useState, useRef, useCallback, useEffect } from "react";
+import React, { useState, useRef, useCallback, useEffect, useLayoutEffect } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import {
   Search,
@@ -57,6 +57,7 @@ import { persistOfflineSale } from "@/lib/offline/sales";
 import { generateId } from "@/lib/utils/id";
 import { requireOnline } from "@/lib/utils/network";
 import { visibleWarehouseIds } from '@/lib/warehouses/staff-visibility';
+import { listParkedCarts, parkCart, removeParkedCart, type ParkedCart } from '@/lib/pos/parked-carts';
 
 async function cartFingerprint(items: CartItem[], subtotal: number) {
   const canonical = JSON.stringify({ subtotal: Number(subtotal.toFixed(2)), items: items.map(item => ({ product_id: item.product.id, warehouse_id: item.warehouse_id, quantity: item.quantity, unit_price: item.unit_price, discount: item.discount })).sort((a, b) => `${a.product_id}:${a.warehouse_id}`.localeCompare(`${b.product_id}:${b.warehouse_id}`)) });
@@ -204,6 +205,7 @@ async function completeSale(payload: {
   amount_paid: number;
   change_amount: number;
   payment_method: string;
+  payment_breakdown?: { cash: number; transfer: number; pos_terminal: number };
   notes?: string;
   receipt_url?: string;
   discount_authorized_by?: string;
@@ -261,6 +263,7 @@ function POSPageInner() {
   const [searchQuery, setSearchQuery] = useState("");
   const [categoryId, setCategoryId] = useState('all');
   const [amountPaid, setAmountPaid] = useState("");
+  const [splitAmounts, setSplitAmounts] = useState({ cash: '', transfer: '', pos_terminal: '' });
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
   const [saleType, setSaleType] = useState<'retail' | 'b2b' | 'b2c'>('retail');
@@ -282,6 +285,8 @@ function POSPageInner() {
   );
   const [lastSaleItems, setLastSaleItems] = useState<CartItem[]>([]);
   const [isHydrated, setIsHydrated] = useState(false);
+  const [parkedCarts, setParkedCarts] = useState<ParkedCart[]>([]);
+  const cartScope = user?.organization_id && user.id ? `${user.organization_id}:${user.id}` : '';
   const searchRef = useRef<HTMLInputElement>(null);
   const printer = usePrinter();
   const [showPrinterMenu, setShowPrinterMenu] = useState(false);
@@ -335,9 +340,74 @@ function POSPageInner() {
     enabled: !!cart.warehouse_id,
   });
 
-  useEffect(() => {
-    setIsHydrated(true);
-  }, []);
+  useLayoutEffect(() => {
+    let active = true;
+    if (!cartScope) {
+      queueMicrotask(() => { if (active) { setIsHydrated(false); setParkedCarts([]); } });
+      return () => { active = false; };
+    }
+    const bind = () => {
+      useCartStore.getState().bindOwner(cartScope);
+      queueMicrotask(() => {
+        if (!active) return;
+        setParkedCarts(listParkedCarts(cartScope));
+        setIsHydrated(true);
+      });
+    };
+    if (useCartStore.persist.hasHydrated()) bind();
+    else {
+      const unsubscribe = useCartStore.persist.onFinishHydration(bind);
+      return () => { active = false; unsubscribe(); };
+    }
+    return () => { active = false; };
+  }, [cartScope]);
+
+  const resetDraftInputs = () => {
+    setAmountPaid(''); setSplitAmounts({ cash: '', transfer: '', pos_terminal: '' });
+    setCustomerName(''); setCustomerPhone(''); setSaleType('retail');
+    setCreditAuthorizedBy(''); setNotes(''); setPaymentReceiptUrl('');
+    setDiscountInput(''); setDiscountReason(''); setDiscountRequestId('');
+    setDiscountCartHash(''); setDiscountStatus('none');
+  };
+
+  const handleParkCart = () => {
+    if (!cartScope || !isHydrated || !cart.items.length || checkoutLockRef.current || checkoutLocked || showReceipt || saleMutation.isPending) return;
+    try {
+      const label = (customerName.trim() || cart.customer_name?.trim() || `Customer ${parkedCarts.length + 1}`).slice(0, 80);
+      const saved = parkCart(cartScope, {
+        label,
+        cart: { items: cart.items, checkout_id: cart.ensureCheckoutId(), discount: cart.discount,
+          tax_rate: cart.tax_rate, warehouse_id: cart.warehouse_id, payment_method: cart.payment_method,
+          customer_name: cart.customer_name, customer_phone: cart.customer_phone, notes: cart.notes },
+        input: { amountPaid, splitAmounts, customerName, customerPhone, saleType,
+          creditAuthorizedBy, notes, paymentReceiptUrl, discountInput, discountReason },
+      });
+      setParkedCarts(current => [saved, ...current]);
+      cart.clearCart(); resetDraftInputs(); setMobileCartOpen(false);
+      toast.success(copy('Shopping list saved on this device'));
+    } catch { toast.error(copy('Could not save this shopping list on this device')); }
+  };
+
+  const handleResumeCart = (draft: ParkedCart) => {
+    if (!cartScope || !isHydrated || cart.items.length || checkoutLockRef.current || checkoutLocked || showReceipt || saleMutation.isPending) return;
+    if (draft.cart.items.some(item => !item?.product?.id || item.product.organization_id !== user?.organization_id || item.warehouse_id !== draft.cart.warehouse_id)) {
+      toast.error(copy('Saved list needs review before it can be opened')); return;
+    }
+    try {
+      // Remove first so a failed device write cannot put one checkout in two carts.
+      removeParkedCart(cartScope, draft.id);
+      cart.restoreCart(draft.cart);
+      setAmountPaid(draft.input.amountPaid || ''); setSplitAmounts(draft.input.splitAmounts || { cash: '', transfer: '', pos_terminal: '' });
+      setCustomerName(draft.input.customerName || ''); setCustomerPhone(draft.input.customerPhone || '');
+      setSaleType(draft.input.saleType || 'retail'); setCreditAuthorizedBy(draft.input.creditAuthorizedBy || '');
+      setNotes(draft.input.notes || ''); setPaymentReceiptUrl(draft.input.paymentReceiptUrl || '');
+      setDiscountInput(draft.input.discountInput || ''); setDiscountReason(draft.input.discountReason || '');
+      // Approval is tied to the exact cart and may have expired while parked.
+      setDiscountRequestId(''); setDiscountCartHash(''); setDiscountStatus('none');
+      setParkedCarts(listParkedCarts(cartScope)); setMobileCartOpen(true);
+      toast.success(copy('Shopping list reopened. Check stock and discounts before payment.'));
+    } catch { toast.error(copy('Could not reopen this shopping list')); }
+  };
 
   useEffect(() => {
     if (!mobileCartOpen) return;
@@ -386,6 +456,7 @@ function POSPageInner() {
       setMobileCartOpen(false);
       cart.clearCart();
       setAmountPaid("");
+      setSplitAmounts({ cash: '', transfer: '', pos_terminal: '' });
       setCustomerName("");
       setCustomerPhone("");
       setSaleType('retail');
@@ -464,7 +535,17 @@ function POSPageInner() {
     }
 
     const total = cart.getTotal();
-    const paid = parseFloat(amountPaid) || 0;
+    const splitValues = Object.values(splitAmounts);
+    if (cart.payment_method === 'split' && splitValues.some(value => value !== '' && !/^\d+(\.\d{1,2})?$/.test(value))) {
+      toast.error('Enter valid amounts with no more than two decimal places for each payment method'); return;
+    }
+    const breakdown = cart.payment_method === 'split' ? {
+      cash: Number(splitAmounts.cash || 0), transfer: Number(splitAmounts.transfer || 0), pos_terminal: Number(splitAmounts.pos_terminal || 0),
+    } : undefined;
+    const paid = breakdown ? Math.round((breakdown.cash + breakdown.transfer + breakdown.pos_terminal) * 100) / 100 : parseFloat(amountPaid) || 0;
+    if (breakdown && Math.round(paid * 100) !== Math.round(total * 100)) {
+      toast.error('Split payment amounts must add up to the sale total'); return;
+    }
 
     if (cart.payment_method !== "partial" && paid < total) {
       toast.error(t.pos.amount_less_than_total);
@@ -534,6 +615,7 @@ function POSPageInner() {
       amount_paid: paid,
       change_amount: Math.max(0, paid - total),
       payment_method: cart.payment_method,
+      payment_breakdown: breakdown,
       notes: notes || undefined,
       receipt_url: paymentReceiptUrl || undefined,
       ...discountAuthorization,
@@ -576,7 +658,9 @@ function POSPageInner() {
   const discountAmount = isHydrated ? cart.getDiscountAmount() : 0;
   const taxAmount = isHydrated ? cart.getTaxAmount() : 0;
   const total = isHydrated ? cart.getTotal() : 0;
-  const paid = isHydrated ? parseFloat(amountPaid) || 0 : 0;
+  const paid = isHydrated ? (cart.payment_method === 'split'
+    ? Object.values(splitAmounts).reduce((sum, value) => sum + (Number(value) || 0), 0)
+    : parseFloat(amountPaid) || 0) : 0;
   const change = isHydrated ? Math.max(0, paid - total) : 0;
 
   const receiptData: ReceiptData | null =
@@ -756,6 +840,7 @@ function POSPageInner() {
                     </div>
                   </button>
                   {product.stock_unit !== 'pack' && (product.units_per_pack ?? 1) > 1 && <Button type="button" variant="outline" size="sm" className="mt-2 w-full" disabled={product.available_quantity < (product.units_per_pack ?? 1)} onClick={() => handleAddToCart(product, product.units_per_pack)}>Add 1 pack ({product.units_per_pack})</Button>}
+                  {product.stock_unit !== 'pack' && (product.units_per_pack ?? 1) >= 2 && (product.units_per_pack ?? 1) % 2 === 0 && <Button type="button" variant="outline" size="sm" className="mt-2 w-full" disabled={product.available_quantity < (product.units_per_pack ?? 1) / 2} onClick={() => handleAddToCart(product, (product.units_per_pack ?? 1) / 2)}>Add half pack ({(product.units_per_pack ?? 1) / 2})</Button>}
                   </div>
                 ),
               )}
@@ -805,6 +890,25 @@ function POSPageInner() {
               <Trash2 className="h-4 w-4" strokeWidth={1.75} />
             </Button>
           )}
+        </div>
+
+        <div className="border-b border-border p-3 space-y-2" aria-label={copy('Saved shopping lists')}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium">{copy('Saved shopping lists')} ({parkedCarts.length})</span>
+            <Button type="button" variant="outline" className="min-h-11" onClick={handleParkCart}
+              disabled={!isHydrated || !cart.items.length || checkoutLocked || saleMutation.isPending || showReceipt}>
+              {copy('Save for later')}
+            </Button>
+          </div>
+          {parkedCarts.length > 0 && <ul className="max-h-36 space-y-1 overflow-y-auto">
+            {parkedCarts.map(draft => <li key={draft.id} className="flex items-center justify-between gap-2 text-xs">
+              <span className="min-w-0 truncate">{draft.label} · {draft.cart.items.length} {copy('items')} · {new Date(draft.saved_at).toLocaleString()}</span>
+              <Button type="button" variant="ghost" className="min-h-11 shrink-0" onClick={() => handleResumeCart(draft)}
+                disabled={!isHydrated || cart.items.length > 0 || checkoutLocked || saleMutation.isPending || showReceipt}>
+                {copy('Resume')}
+              </Button>
+            </li>)}
+          </ul>}
         </div>
 
         {/* Cart Items */}
@@ -860,6 +964,7 @@ function POSPageInner() {
                     <Plus className="h-3 w-3" strokeWidth={1.75} />
                   </Button>
                   {item.product.stock_unit !== 'pack' && (item.product.units_per_pack ?? 1) > 1 && <Button variant="outline" size="sm" onClick={() => handleAddToCart(item.product as Product & { available_quantity: number }, item.product.units_per_pack)}>+ Pack</Button>}
+                  {item.product.stock_unit !== 'pack' && (item.product.units_per_pack ?? 1) >= 2 && (item.product.units_per_pack ?? 1) % 2 === 0 && <Button variant="outline" size="sm" onClick={() => handleAddToCart(item.product as Product & { available_quantity: number }, (item.product.units_per_pack ?? 1) / 2)}>+ Half pack</Button>}
                   <Button
                     variant="ghost"
                     size="icon-sm"
@@ -1055,7 +1160,14 @@ function POSPageInner() {
           </div>
 
           {/* Amount Paid */}
-          <div className="space-y-1">
+          {cart.payment_method === 'split' ? <div className="space-y-2">
+            <p className="text-xs font-medium">How much did the customer pay by each method?</p>
+            {(['cash', 'transfer', 'pos_terminal'] as const).map(method => <label key={method} className="block space-y-1 text-xs">
+              {method === 'cash' ? 'Cash' : method === 'transfer' ? 'Bank transfer' : 'POS terminal'}
+              <Input type="number" min="0" step="0.01" inputMode="decimal" value={splitAmounts[method]} onChange={e => setSplitAmounts(current => ({ ...current, [method]: e.target.value }))} className="h-9 tt-tabular" />
+            </label>)}
+            <p className="tt-muted text-xs">Entered: {formatCurrency(paid)} of {formatCurrency(total)}</p>
+          </div> : <div className="space-y-1">
             <Label className="text-xs">{t.pos.amount_paid_currency}</Label>
             <Input
               type="number"
@@ -1073,7 +1185,7 @@ function POSPageInner() {
                 {t.pos.change}: {formatCurrency(change)}
               </p>
             )}
-          </div>
+          </div>}
 
           {/* Complete Sale Button — README §9.2 big-touch primary CTA */}
           <div className="sticky bottom-0 -mx-4 border-t border-border bg-card/95 px-4 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur">
@@ -1108,6 +1220,11 @@ function POSPageInner() {
               <p className="truncate text-xs text-muted-foreground">{t.pos.cart} · {cart.items.reduce((n, item) => n + item.quantity, 0)}</p>
               <p className="tt-mono tt-tabular text-base font-bold">{formatCurrency(total)}</p>
             </div>
+            {parkedCarts.length > 0 && (
+              <Button type="button" variant="outline" className="min-h-12 shrink-0 px-2 text-xs" aria-controls="pos-cart" aria-label={`${copy('Saved shopping lists')} (${parkedCarts.length})`} onClick={() => setMobileCartOpen(true)}>
+                {copy('Saved')} ({parkedCarts.length})
+              </Button>
+            )}
             <Button
               ref={cartOpenButtonRef}
               className="min-h-12 min-w-32"

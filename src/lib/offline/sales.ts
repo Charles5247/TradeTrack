@@ -26,6 +26,7 @@ export interface OfflineSalePayload {
   amount_paid: number;
   change_amount: number;
   payment_method: string;
+  payment_breakdown?: { cash: number; transfer: number; pos_terminal: number };
   customer_name?: string;
   customer_phone?: string;
   sale_type?: 'retail' | 'b2b' | 'b2c';
@@ -65,6 +66,7 @@ export async function persistOfflineSale(payload: OfflineSalePayload) {
     amount_paid: payload.amount_paid,
     change_amount: payload.change_amount,
     payment_method: payload.payment_method,
+    ...(payload.payment_breakdown ? { payment_breakdown: payload.payment_breakdown } : {}),
     customer_name: payload.customer_name ?? null,
     customer_phone: payload.customer_phone ?? null,
     payment_status: payload.amount_paid >= payload.total
@@ -138,6 +140,19 @@ export async function persistOfflineSale(payload: OfflineSalePayload) {
     );
   }
 
+  // Validate the whole cart in the same transaction before it commits. This
+  // also covers two lines for the same product in one checkout.
+  const remainingByProductWarehouse = new Map<string, number>();
+  for (const item of saleItems) {
+    const key = `${item.product_id}::${item.warehouse_id}`;
+    const stock = inventoryByProductWarehouse.get(key);
+    const available = remainingByProductWarehouse.get(key) ?? Number(stock?.quantity ?? NaN);
+    if (!Number.isFinite(available) || available < item.quantity) {
+      throw new Error('Not enough current stock for this item. Refresh inventory or reduce the quantity before checkout.');
+    }
+    remainingByProductWarehouse.set(key, available - item.quantity);
+  }
+
   for (const item of saleItems) {
     await transaction.objectStore('sale_items').put(item);
 
@@ -149,7 +164,7 @@ export async function persistOfflineSale(payload: OfflineSalePayload) {
     if (stock) {
       const updated = {
         ...stock,
-        quantity: Math.max(0, Number(stock.quantity ?? 0) - item.quantity),
+        quantity: Number(stock.quantity) - item.quantity,
         updated_at: createdAt,
       };
       await transaction.objectStore('inventory').put(updated);

@@ -55,6 +55,19 @@ describe("persistOfflineSale", () => {
     expect(queueItems.some((item) => item.table_name === "sales")).toBe(true);
   });
 
+  it('keeps split tender amounts attached to an offline checkout and rejects changed retry details', async () => {
+    const sale = {
+      checkout_id: generateId(), cashier_id: 'cashier-1', organization_id: 'org-1', warehouse_id: 'warehouse-1',
+      invoice_number: 'INV-SPLIT', items: [{ product_id: 'product-1', warehouse_id: 'warehouse-1', quantity: 1, unit_price: 100, cost_price: 80, discount: 0, total: 100 }],
+      subtotal: 100, discount: 0, tax: 0, total: 100, amount_paid: 100, change_amount: 0,
+      payment_method: 'split', payment_breakdown: { cash: 50, transfer: 50, pos_terminal: 0 },
+    };
+    await persistOfflineSale(sale);
+    const queue = await (await getDB()).getAll('sync_queue');
+    expect(queue.find(item => item.table_name === 'sales')?.payload).toMatchObject({ payment_breakdown: sale.payment_breakdown });
+    await expect(persistOfflineSale({ ...sale, payment_breakdown: { cash: 60, transfer: 40, pos_terminal: 0 } })).rejects.toThrow('different sale details');
+  });
+
   /**
    * Regression test for the remaining checkout-freeze path: a device that
    * has been OFFLINE for a long time accumulates a large PENDING backlog

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { apiContext } from '@/lib/auth/api-context';
-import { dailySales, vendorMismatches } from '@/lib/accounting/reconciliation';
+import { dailyCashMovement, dailySales, lagosDay, vendorMismatches } from '@/lib/accounting/reconciliation';
 
 const uuidSchema = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 const paymentMethodSchema = z.enum(['cash', 'transfer', 'pos_terminal', 'split', 'partial']);
@@ -26,7 +26,7 @@ const postSchema = z.union([
 ]);
 
 async function paginate<Row>(
-  fetchPage: (start: number, end: number) => PromiseLike<{ data: Row[] | null; error: { message: string } | null }>,
+  fetchPage: (start: number, end: number) => PromiseLike<{ data: Row[] | null; error: { message: string; code?: string } | null }>,
 ): Promise<Row[]> {
   const rows: Row[] = [];
   for (let start = 0; ; start += 1000) {
@@ -36,6 +36,12 @@ async function paginate<Row>(
     rows.push(...page);
     if (page.length < 1000) return rows;
   }
+}
+
+function isMissingTableError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return false;
+  const code = (error as { code?: unknown }).code;
+  return code === 'PGRST205' || code === '42P01';
 }
 
 export async function GET(request: Request) {
@@ -48,6 +54,22 @@ export async function GET(request: Request) {
       paginate((start, end) => db.from('inventory_movements').select('*').eq('organization_id', org).order('id').range(start, end)),
       paginate((start, end) => db.from('cash_up_closes').select('*').eq('organization_id', org).order('id').range(start, end)),
     ]);
+    let expensesAvailable = true;
+    const expenses = await paginate((start, end) =>
+      db.from('business_expenses').select('*').eq('organization_id', org).order('id').range(start, end),
+    ).catch(error => {
+      if (isMissingTableError(error)) {
+        expensesAvailable = false;
+        return [];
+      }
+      throw error;
+    });
+    const expenseVoids = expensesAvailable
+      ? await paginate((start, end) =>
+        db.from('business_expense_voids').select('*').eq('organization_id', org).order('id').range(start, end),
+      )
+      : [];
+    const voidedExpenseIds = new Set<string>(expenseVoids.map(row => row.expense_id));
     const reversed = new Set<string>(reversals.filter(r => r.kind !== 'vendor_payment_correction').map(r => r.sale_id));
     const corrected = new Set<string>(reversals.filter(r => r.kind === 'vendor_payment_correction').map(r => r.sale_id));
     const params = new URL(request.url).searchParams;
@@ -63,12 +85,24 @@ export async function GET(request: Request) {
         discount: 0,
         change_amount: 0,
       }));
-    const visible = [...sales, ...history].filter(
-      s => (!params.get('from') || s.created_at >= params.get('from')!)
-        && (!params.get('to') || s.created_at < `${params.get('to')}T23:59:59.999Z`),
-    );
+    const withinDates = (value: string) =>
+      (!params.get('from') || lagosDay(value) >= params.get('from')!)
+      && (!params.get('to') || lagosDay(value) <= params.get('to')!);
+    const visible = [...sales, ...history].filter(s => withinDates(s.created_at));
+    const visibleExpenses = expenses.filter(e => withinDates(e.incurred_at));
+    const { data: expenseActors, error: actorsError } = await db.from('users').select('id,full_name').eq('organization_id', org);
+    if (actorsError) throw actorsError;
+    const actorNames = new Map((expenseActors ?? []).map(actor => [actor.id, actor.full_name]));
+    const reportSales = visible.map(s => corrected.has(s.id) ? { ...s, amount_paid: s.total, payment_status: 'paid' } : s);
     return Response.json({
-      daily: dailySales(visible.map(s => corrected.has(s.id) ? { ...s, amount_paid: s.total, payment_status: 'paid' } : s), reversed),
+      expenses_available: expensesAvailable,
+      daily: dailySales(reportSales, reversed),
+      cash_movement: dailyCashMovement(reportSales, visibleExpenses.filter(e => !voidedExpenseIds.has(e.id)), reversed),
+      expenses: visibleExpenses.map(e => ({
+        ...e,
+        recorded_by_name: actorNames.get(e.recorded_by) ?? 'Former staff member',
+        voided: voidedExpenseIds.has(e.id),
+      })),
       mismatches: vendorMismatches(vendors, sales, corrected),
       exceptions: [...reversals, ...visible.filter(s => Number(s.discount) > 0), ...movements.filter(m => m.movement_type === 'adjustment')],
       movements: movements.filter(m => m.reference_type === 'inventory_ledger' || m.reference_type === 'ai_stock_receipt'),

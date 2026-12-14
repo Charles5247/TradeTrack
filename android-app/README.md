@@ -138,7 +138,7 @@ gradle assembleRelease --no-daemon
 
 # Point a specific build at a different deployment without editing any
 # source file:
-gradle assembleRelease --no-daemon -PappUrl=https://trackasuwa.com
+gradle assembleRelease --no-daemon -PappUrl=https://www.trackasuwa.com
 ```
 
 Both commands produce `app/build/outputs/apk/release/app-release-unsigned.apk`
@@ -151,10 +151,10 @@ public marketing site — sending the shell straight to `/login` means
 an already-authenticated trader is forwarded on to `/dashboard`
 automatically by the web app's own auth middleware, with no extra step.
 
-The default deployment baked into `build.gradle` (when `-PappUrl` is not passed)
-remains `https://trackasuwa.vercel.app` — this
-mechanism only makes the domain swappable at build time, it does not
-perform any actual domain change.
+The default deployment baked into `build.gradle` is
+`https://www.trackasuwa.com`. The new origin has separate WebView storage;
+confirm pending offline uploads on the old origin have synced before updating.
+Do not uninstall an app holding unsynced data.
 
 To make a permanent change to the _default_ (i.e. change what happens
 when nobody passes `-PappUrl` at all), edit the fallback string inside

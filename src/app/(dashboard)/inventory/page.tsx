@@ -267,6 +267,8 @@ function InventoryPageInner() {
   const [adjustType, setAdjustType] = useState<'in' | 'out' | 'adjustment'>('in');
   const [adjustQty, setAdjustQty] = useState('');
   const [buyingCost, setBuyingCost] = useState('');
+  const [stockExpiryDate, setStockExpiryDate] = useState('');
+  const [stockBatchNumber, setStockBatchNumber] = useState('');
   const [adjustNotes, setAdjustNotes] = useState('');
   const [adjustReason, setAdjustReason] = useState('');
 
@@ -291,6 +293,23 @@ function InventoryPageInner() {
     networkMode: 'always',
     queryFn: () => fetchInventory(user, warehouseFilter, statusFilter, search, sort),
   });
+  const { data: expiringDeliveries = [], error: expiryError } = useQuery({
+    queryKey: ['stock-expiry-deliveries', user?.organization_id],
+    enabled: Boolean(user?.organization_id) && ['business_owner', 'admin'].includes(user?.role || '') && !isOffline(),
+    queryFn: async () => {
+      const today = new Date().toISOString().slice(0, 10);
+      const soon = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+      const db = createClient();
+      const fields = 'id,product_id,warehouse_id,expiry_date,batch_number,received_quantity,product:products!product_cost_history_product_id_fkey(name)';
+      const [expired, upcoming] = await Promise.all([
+        db.from('product_cost_history').select(fields).lt('expiry_date', today).order('expiry_date', { ascending: false }).limit(10),
+        db.from('product_cost_history').select(fields).gte('expiry_date', today).lte('expiry_date', soon).order('expiry_date').limit(10),
+      ]);
+      if (expired.error) throw expired.error;
+      if (upcoming.error) throw upcoming.error;
+      return [...(expired.data || []), ...(upcoming.data || [])];
+    },
+  });
 
   const inventoryGroup = (item: Record<string, unknown>) => {
     const product = item.product as { category?: { name?: string } | null; supplier?: { name?: string } | null } | null;
@@ -305,20 +324,24 @@ function InventoryPageInner() {
 
   const adjustMutation = useMutation({
     networkMode: 'always',
-    mutationFn: async (payload: Parameters<typeof adjustStock>[0] & { unit_cost?: number }) =>
+    mutationFn: async (payload: Parameters<typeof adjustStock>[0] & { unit_cost?: number; expiry_date?: string; batch_number?: string }) =>
       payload.movement_type === 'in'
         ? receiveStockAtCost({ organization_id: payload.organization_id, product_id: payload.product_id,
             warehouse_id: payload.warehouse_id, quantity: payload.quantity_change,
-            unit_cost: payload.unit_cost!, notes: payload.notes })
+            unit_cost: payload.unit_cost!, notes: payload.notes,
+            expiry_date: payload.expiry_date, batch_number: payload.batch_number })
         : adjustStock(payload),
     onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ['inventory'] });
       queryClient.invalidateQueries({ queryKey: ['products'] });
       queryClient.invalidateQueries({ queryKey: ['pos-products'] });
       queryClient.invalidateQueries({ queryKey: ['product-cost-history'] });
+      queryClient.invalidateQueries({ queryKey: ['stock-expiry-deliveries'] });
       setAdjustDialog(null);
       setAdjustQty('');
       setBuyingCost('');
+      setStockExpiryDate('');
+      setStockBatchNumber('');
       setAdjustNotes('');
       if (result?.offline) {
         toast.success(t.inventory.adjusted_success, {
@@ -343,6 +366,8 @@ function InventoryPageInner() {
       toast.error('Enter the actual buying cost per unit.');
       return;
     }
+    if (adjustType === 'in' && stockBatchNumber.trim() && !stockExpiryDate)
+      return toast.error('Enter the expiry date for this batch.');
     const product = adjustDialog.product as { id: string } | null;
     adjustMutation.mutate({
       organization_id: (user as unknown as { organization_id: string }).organization_id,
@@ -357,6 +382,8 @@ function InventoryPageInner() {
       notes: adjustNotes,
       reason: adjustReason,
       unit_cost: adjustType === 'in' ? Number(buyingCost) : undefined,
+      expiry_date: adjustType === 'in' ? stockExpiryDate || undefined : undefined,
+      batch_number: adjustType === 'in' ? stockBatchNumber || undefined : undefined,
     });
   };
 
@@ -409,6 +436,16 @@ function InventoryPageInner() {
           loading={isLoading}
         />
       </div>
+
+      {expiringDeliveries.length > 0 && <Card><CardContent className="space-y-2 pt-5">
+        <h2 className="font-semibold">{copy('Deliveries with expired dates or dates within 30 days')}</h2>
+        <p className="text-xs text-muted-foreground">{copy('Check the physical stock. These are receipt dates, not verified remaining batch quantities.')}</p>
+        <ul className="space-y-1 text-sm">{expiringDeliveries.map(row => <li key={row.id} className="flex flex-wrap justify-between gap-2 border-t border-border pt-2">
+          <span>{(row.product as { name?: string } | null)?.name || row.product_id}{row.batch_number ? ` · ${row.batch_number}` : ''} · {row.received_quantity} {copy('received')}</span>
+          <span className={row.expiry_date! < new Date().toISOString().slice(0, 10) ? 'font-semibold text-destructive' : 'font-semibold text-amber-600'}>{row.expiry_date}</span>
+        </li>)}</ul>
+      </CardContent></Card>}
+      {expiryError && <p className="text-xs text-muted-foreground">{copy('Delivery expiry notices will appear after the database update.')}</p>}
 
       {/* Filters */}
       <div className="flex flex-wrap gap-3">
@@ -594,6 +631,11 @@ function InventoryPageInner() {
                 <Label htmlFor="stock-buying-cost">{copy('Buying cost per unit for this stock')}</Label>
                 <Input id="stock-buying-cost" type="number" min="0" step="0.01" value={buyingCost} onChange={event => setBuyingCost(event.target.value)} placeholder="0.00" />
                 <p className="text-xs text-muted-foreground">{copy('Trackasuwa will update the average buying cost and keep this receipt in product history.')}</p>
+                <Label htmlFor="stock-expiry-date">{copy('Expiry date for this delivery (optional)')}</Label>
+                <Input id="stock-expiry-date" type="date" value={stockExpiryDate} onChange={event => setStockExpiryDate(event.target.value)} />
+                <Label htmlFor="stock-batch-number">{copy('Batch or lot number (optional)')}</Label>
+                <Input id="stock-batch-number" maxLength={100} value={stockBatchNumber} onChange={event => setStockBatchNumber(event.target.value)} />
+                <p className="text-xs text-muted-foreground">{copy('This records the delivery expiry. Ordinary POS does not yet track how many items remain in each batch.')}</p>
               </div>}
               <div className="space-y-2">
                 <Label>{t.inventory.reason_required}</Label>

@@ -5,7 +5,7 @@ import { TranslatedLabel, TranslatedText, useCopy } from '@/i18n/text';
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { ChevronLeft, ChevronRight, Store, Shield, LogOut } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Store, Shield, LogOut } from "lucide-react";
 import { cn } from "@/lib/utils/cn";
 import { useUIStore, useAuthStore, useNotificationStore } from "@/store";
 import { Badge } from "@/components/ui/badge";
@@ -17,10 +17,12 @@ import {
 import { useI18n } from "@/i18n";
 import { useOrganization } from "@/components/shared/organization-provider";
 import { Logo } from "@/components/layout/logo";
-import { getNavGroupsForRole } from "@/components/layout/nav-config";
+import { getMobileNavGroups, getNavGroupsForRole } from "@/components/layout/nav-config";
 import { isPosRoute } from "@/lib/utils/route-mode";
 import type { UserRole } from "@/types";
 import { useAndroidUpdate } from '@/lib/downloads/use-android-update';
+import { createClient } from '@/lib/supabase/client';
+import { OPTIONAL_FEATURES, featureForPath, isFeatureHidden, type FeatureUsage } from '@/lib/navigation/optional-features';
 
 /**
  * Rebuilt per README §6.3 / design_files/shell.jsx's `Sidebar` +
@@ -57,6 +59,8 @@ export function Sidebar() {
   const { available: androidUpdateAvailable } = useAndroidUpdate();
 
   const [isMobile, setIsMobile] = useState(false);
+  const [openMobileGroup, setOpenMobileGroup] = useState<string | null>(null);
+  const [trackedFeatures, setTrackedFeatures] = useState<{ orgId: string; rows: FeatureUsage[] } | null>(null);
   const forceCollapsed = isPosRoute(pathname ?? "");
 
   useEffect(() => {
@@ -70,6 +74,53 @@ export function Sidebar() {
     return () => media.removeEventListener("change", updateViewport);
   }, [setMobileSidebarOpen]);
 
+  useEffect(() => {
+    const orgId = organization?.id;
+    if (!orgId || user?.role === 'platform_owner') return;
+    let cancelled = false;
+    const pendingKey = `trackasuwa:optional-feature-use:${orgId}`;
+    const activeFeature = featureForPath(pathname);
+    const rememberUse = () => {
+      if (!activeFeature) return;
+      try {
+        const pending = JSON.parse(localStorage.getItem(pendingKey) || '[]');
+        const keys = Array.isArray(pending) ? pending.filter((key): key is string => typeof key === 'string') : [];
+        localStorage.setItem(pendingKey, JSON.stringify([...new Set([...keys, activeFeature])]));
+      } catch { /* Keep every tool visible if device storage is unavailable. */ }
+    };
+    const refresh = async () => {
+      if (!navigator.onLine) { rememberUse(); if (!cancelled) setTrackedFeatures({ orgId, rows: [] }); return; }
+      const db = createClient();
+      const { data: existing, error: readError } = await db.from('merchant_optional_feature_usage')
+        .select('feature_key,last_used_at,keep_visible').eq('organization_id', orgId);
+      if (readError || cancelled) { if (!cancelled) setTrackedFeatures({ orgId, rows: [] }); return; }
+      const missing = OPTIONAL_FEATURES.filter(key => !existing?.some(row => row.feature_key === key));
+      if (missing.length) {
+        const { error } = await db.from('merchant_optional_feature_usage').upsert(
+          missing.map(feature_key => ({ organization_id: orgId, feature_key })),
+          { onConflict: 'organization_id,feature_key', ignoreDuplicates: true },
+        );
+        if (error) { if (!cancelled) setTrackedFeatures({ orgId, rows: [] }); return; }
+      }
+      let pending: string[] = [];
+      try { const stored = JSON.parse(localStorage.getItem(pendingKey) || '[]'); if (Array.isArray(stored)) pending = stored; } catch { /* Ignore malformed device data. */ }
+      const touched = OPTIONAL_FEATURES.filter(key => key === activeFeature || pending.includes(key));
+      for (const feature_key of touched) {
+        const { error } = await db.from('merchant_optional_feature_usage').update({ last_used_at: new Date().toISOString() })
+          .eq('organization_id', orgId).eq('feature_key', feature_key);
+        if (error) { if (!cancelled) setTrackedFeatures({ orgId, rows: [] }); return; }
+      }
+      if (touched.length) try { localStorage.removeItem(pendingKey); } catch { /* Storage may be disabled. */ }
+      const { data, error } = await db.from('merchant_optional_feature_usage')
+        .select('feature_key,last_used_at,keep_visible').eq('organization_id', orgId);
+      if (!cancelled) setTrackedFeatures({ orgId, rows: error ? [] : data ?? [] });
+    };
+    void refresh();
+    window.addEventListener('online', refresh);
+    window.addEventListener('trackasuwa:feature-usage', refresh);
+    return () => { cancelled = true; window.removeEventListener('online', refresh); window.removeEventListener('trackasuwa:feature-usage', refresh); };
+  }, [organization?.id, pathname, user?.role]);
+
   const sidebarOpen = isMobile
     ? mobileSidebarOpen
     : forceCollapsed
@@ -82,7 +133,17 @@ export function Sidebar() {
     ? "TracKasuwa Platform"
     : organization?.name ?? t.app.name;
 
-  const groups = getNavGroupsForRole(user?.role as UserRole | undefined, industry);
+  const simpleMenu = organization?.settings?.simple_navigation === true && user?.role !== 'platform_owner';
+  const featureUsage = trackedFeatures && trackedFeatures.orgId === organization?.id ? trackedFeatures.rows : [];
+  const groups = getNavGroupsForRole(user?.role as UserRole | undefined, industry).map(group => ({
+    ...group,
+    items: group.items.filter(item => {
+      if (simpleMenu && OPTIONAL_FEATURES.some(key => key === item.navKey)) return false;
+      const usage = featureUsage.find(row => row.feature_key === item.navKey);
+      return !isFeatureHidden(usage);
+    }),
+  }));
+  const visibleGroups = isMobile ? getMobileNavGroups(groups, user?.role as UserRole | undefined) : groups;
   const WorkspaceIcon = user?.role === "platform_owner" ? Shield : Store;
 
   return (
@@ -157,14 +218,24 @@ export function Sidebar() {
 
         {/* Navigation groups */}
         <nav className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-none px-3 pb-3">
-          {groups.map((group) => (
-            <div key={group.title} className="mb-2">
-              {sidebarOpen && (
+          {visibleGroups.map((group) => {
+            const mobileGroupExpanded = openMobileGroup === null
+              ? group.items.some(item => {
+                  const itemPath = item.href.split('#')[0];
+                  return pathname === itemPath || (itemPath !== '/dashboard' && pathname?.startsWith(`${itemPath}/`));
+                })
+              : openMobileGroup === group.title;
+            const groupId = `mobile-nav-${group.title.toLowerCase().replaceAll(' ', '-')}`;
+            return (
+              <div key={group.title} className="mb-2">
+              {isMobile && group.title !== 'Quick access' && <button type="button" className="flex min-h-11 w-full items-center justify-between rounded-md px-3 text-sm font-semibold text-foreground hover:bg-[var(--c-surfaceAlt)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" aria-expanded={mobileGroupExpanded} aria-controls={groupId} onClick={() => setOpenMobileGroup(mobileGroupExpanded ? '' : group.title)}><TranslatedLabel>{group.title}</TranslatedLabel><ChevronDown className={cn('h-4 w-4 transition-transform', mobileGroupExpanded && 'rotate-180')} aria-hidden="true" /></button>}
+              {sidebarOpen && !isMobile && (
                 <div className="tt-nav-section-label px-2 pt-3 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--c-textFaint)]">
                   <TranslatedLabel>{group.title}</TranslatedLabel>
                 </div>
               )}
-              <div className="flex flex-col gap-[1px]">
+              {isMobile && group.title === 'Quick access' && <div className="tt-nav-section-label px-2 pt-3 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--c-textFaint)]"><TranslatedLabel>{group.title}</TranslatedLabel></div>}
+              <div id={isMobile && group.title !== 'Quick access' ? groupId : undefined} className={cn('flex flex-col gap-[1px]', isMobile && group.title !== 'Quick access' && !mobileGroupExpanded && 'hidden')}>
                 {group.items.map((item) => {
                   const isActive =
                     (user?.role === "platform_owner" && pathname === "/dashboard" && item.href === "/admin") ||
@@ -180,14 +251,14 @@ export function Sidebar() {
                       key={item.href}
                       href={item.href}
                       className={cn(
-                        "flex items-center gap-3 px-3 py-2 rounded-[var(--radius)] text-sm font-medium transition-all duration-[140ms] group relative",
+                        "flex items-center gap-3 px-3 py-2 min-h-11 rounded-[var(--radius)] text-sm font-medium transition-all duration-[140ms] group relative",
                         isActive
                           ? "bg-[color-mix(in_oklch,var(--c-primary),transparent_90%)] text-primary font-semibold"
                           : "text-[var(--c-textMuted)] hover:bg-[var(--c-surfaceAlt)] hover:text-foreground",
                         !sidebarOpen && "justify-center",
                       )}
                       onClick={() => {
-                        if (isMobile) setMobileSidebarOpen(false);
+                        if (isMobile) { setOpenMobileGroup(null); setMobileSidebarOpen(false); }
                       }}
                     >
                       {isActive && (
@@ -224,8 +295,9 @@ export function Sidebar() {
                   );
                 })}
               </div>
-            </div>
-          ))}
+              </div>
+            );
+          })}
         </nav>
 
         {/* User Info */}

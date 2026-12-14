@@ -60,7 +60,7 @@ export async function resetPassword(email: string) {
   const supabase = await createClient();
   if (!supabase) return { data: {}, error: new Error('Supabase is not configured') };
   return supabase.auth.resetPasswordForEmail(email, {
-    redirectTo: `${process.env.NEXT_PUBLIC_APP_URL}/reset-password`,
+    redirectTo: "https://www.trackasuwa.com/reset-password",
   });
 }
 

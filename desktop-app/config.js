@@ -40,7 +40,7 @@ const path = require("path");
 // be overridden without rebuilding via TracKasuwa_APP_URL or
 // TracKasuwa-config.json (see getAppUrl() below).
 // ─────────────────────────────────────────────────────────────────
-const DEFAULT_APP_URL = "https://trackasuwa.vercel.app";
+const DEFAULT_APP_URL = "https://www.trackasuwa.com";
 
 // The path the shell opens on launch. "/" now serves the public
 // marketing site. Open the dashboard, which is prepared for offline use;
