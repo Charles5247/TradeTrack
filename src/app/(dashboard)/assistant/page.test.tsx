@@ -170,3 +170,13 @@ it('shows a separate processing screen and restores the source if preparation fa
   expect(host.querySelector('[role="alert"]')?.textContent).toBe('Try again when connected.');
   expect(mock.create).not.toHaveBeenCalled();
 });
+
+it('uses ArrowLeft instead of X for Back to overview navigation', async () => {
+  await act(async () => root.render(<AssistantPage />));
+  await openIntake();
+  const backButton = host.querySelector<HTMLButtonElement>('button[aria-label="Back to overview"]')!;
+  expect(backButton).not.toBeNull();
+  const svg = backButton.querySelector('svg')!;
+  expect(svg.getAttribute('class')).toContain('lucide-arrow-left');
+  expect(svg.getAttribute('class')).not.toContain('lucide-x');
+});

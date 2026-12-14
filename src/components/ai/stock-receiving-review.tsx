@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { ArrowRight, Check, Clock3, FileText, Receipt, TriangleAlert, WifiOff, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, Clock3, FileText, Receipt, TriangleAlert, WifiOff } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { getDB } from '@/lib/offline/db';
 import { loadStockReview, saveStockReview, initializeStockReviewRows, saveServerStockReview,
@@ -728,7 +728,7 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
     <header className={styles.heading}>
       <div><h1 ref={heading} tabIndex={-1}>{copy(title)}</h1><p>{copy(subtitle)}</p></div>
       {onBackToOverview && stage !== 'result' && <Button variant="ghost" className={styles.back} disabled={navigationLocked} onClick={navigateBack}>
-        <X aria-hidden="true" /><span>{copy('Back to overview')}</span></Button>}
+        <ArrowLeft aria-hidden="true" /><span>{copy('Back to overview')}</span></Button>}
     </header>
     {!isOnline && <div role="status" className={styles.notice} data-tone="warning">
       <WifiOff aria-hidden="true" />

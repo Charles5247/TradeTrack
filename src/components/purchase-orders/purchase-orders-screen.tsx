@@ -502,7 +502,7 @@ function PurchaseOrdersPageInner({ createMode }: { createMode: boolean }) {
                             <Button
                               size="sm"
                               variant="outline"
-                              className="min-h-11 sm:min-h-0 sm:h-8 text-xs text-destructive border-destructive/30"
+                              className="min-h-11 sm:min-h-0 sm:h-8 text-xs text-[var(--c-danger-ink)] border-[color-mix(in_oklch,var(--c-danger),transparent_70%)]"
                               onClick={() => cancelMutation.mutate(po.id)}
                               disabled={!isOnline || !po.lifecycleReady || sendMutation.isPending || cancelMutation.isPending || receiveMutation.isPending}
                             >
@@ -515,7 +515,7 @@ function PurchaseOrdersPageInner({ createMode }: { createMode: boolean }) {
                             <Button
                               size="sm"
                               variant="outline"
-                              className="min-h-11 sm:min-h-0 sm:h-8 text-xs text-[var(--c-success)] border-[color-mix(in_oklch,var(--c-success),transparent_70%)]"
+                              className="min-h-11 sm:min-h-0 sm:h-8 text-xs text-[var(--c-success-ink)] border-[color-mix(in_oklch,var(--c-success),transparent_70%)]"
                               onClick={() => receiveMutation.mutate(po.id)}
                               disabled={!isOnline || !po.lifecycleReady || receiveMutation.isPending || cancelMutation.isPending}
                             >
@@ -524,7 +524,7 @@ function PurchaseOrdersPageInner({ createMode }: { createMode: boolean }) {
                             <Button
                               size="sm"
                               variant="outline"
-                              className="min-h-11 sm:min-h-0 sm:h-8 text-xs text-destructive border-destructive/30"
+                              className="min-h-11 sm:min-h-0 sm:h-8 text-xs text-[var(--c-danger-ink)] border-[color-mix(in_oklch,var(--c-danger),transparent_70%)]"
                               onClick={() => cancelMutation.mutate(po.id)}
                               disabled={!isOnline || !po.lifecycleReady || sendMutation.isPending || cancelMutation.isPending || receiveMutation.isPending}
                             >
@@ -737,7 +737,7 @@ function PurchaseOrdersPageInner({ createMode }: { createMode: boolean }) {
               </div>}
 
               {viewPO.status === 'received' && (
-                <p className="text-xs text-[var(--c-success)] flex items-center gap-1">
+                <p className="text-xs text-[var(--c-success-ink)] flex items-center gap-1">
                   <CheckCircle className="h-3 w-3" strokeWidth={1.75} />
                   {t.purchaseOrders.received_by_label}{' '}
                   {(viewPO.receiver as { full_name?: string } | undefined)?.full_name || '—'}

@@ -211,7 +211,7 @@ function LocalPriceReview({
 
   return <div className="min-w-0 space-y-4 text-sm">
     {!online && <p role="status">{copy('Reconnect to check offers or review a price change.')}</p>}
-    {error && <p role="alert" className="break-words text-destructive">{error}</p>}
+    {error && <p role="alert" className="break-words text-[var(--c-danger-ink)]">{error}</p>}
     {busy && <p role="status">{copy('Working on your price check…')}</p>}
     {lookupEnabled && !priceChange && !recovering && <form className="space-y-3" onSubmit={event => {
       event.preventDefault();

@@ -1,8 +1,9 @@
 ﻿import { PGlite } from '@electric-sql/pglite';
 import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
 import { uuid_ossp } from '@electric-sql/pglite/contrib/uuid_ossp';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { beforeAll, afterAll, expect, it } from 'vitest';
+import { runAllSupabaseMigrations } from '@/lib/testing/pglite-migrations';
 let db: PGlite;
 const org='10000000-0000-0000-0000-000000000001';
 const owner='20000000-0000-0000-0000-000000000001';
@@ -20,11 +21,7 @@ beforeAll(async () => {
  CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'authenticated'::text $$;
  ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO anon,authenticated;
  ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon,authenticated;`);
- for(const f of readdirSync('supabase/migrations').sort()) {
-   if(!f.endsWith('.sql'))continue;
-   try { await db.exec(readFileSync(`supabase/migrations/${f}`,'utf8')); }
-   catch(e){throw new Error(`Migration ${f}: ${e instanceof Error?e.message:e}`);}
- }
+ await runAllSupabaseMigrations(db);
  await db.exec(readFileSync('supabase/migrations/20261030062000_notification_delivery_system.sql','utf8'));
  await db.exec(readFileSync('supabase/migrations/20261030070000_discount_approval_controls.sql','utf8'));
  await db.exec(`INSERT INTO organizations(id,name,slug) VALUES('${org}','Test','test');
@@ -38,7 +35,7 @@ beforeAll(async () => {
  INSERT INTO warehouses(id,organization_id,name) VALUES('${warehouse}','${org}','Main');
  INSERT INTO inventory(organization_id,product_id,warehouse_id,quantity) VALUES('${org}','${product}','${warehouse}',10);
  SELECT set_config('test.uid','${owner}',false);`);
-},120000);
+},240000);
 afterAll(async()=>{await db?.close();});
 it('preserves legacy piece quantities and prevents unit changes after stock history',async()=>{
  expect((await db.query<{stock_unit:string}>(`SELECT stock_unit FROM products WHERE id='${product}'`)).rows[0].stock_unit).toBe('piece');

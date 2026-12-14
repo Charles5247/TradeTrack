@@ -5,7 +5,7 @@ import { useAuthStore } from '@/store';
 import * as offlineDB from '@/lib/offline/db';
 import { reviewActionSchema, reviewSnapshotSchema, type StockReviewSnapshot, type StockSelection,
   type ReviewedStockOperation, type StockExecution } from './stock-review-contract';
-import { clearStockReview, createStockReview, loadStockReview, initializeStockReviewRows, saveStockReview,
+import { clearAiLocalStoragePointers, clearStockReview, createStockReview, hasUnsyncedStockReviewDraft, loadStockReview, initializeStockReviewRows, saveStockReview,
   saveServerStockReview, previewStockSelection, approveStockSelection, submitStockReviewReceipt,
   stageFirstStockLocation, resolveFirstStockLocation,
   recordStockExecution, resumeLegacyStockReview, type StockReviewRow, type StockReviewScope, type StockReviewAttempt } from './stock-review-draft';
@@ -315,4 +315,43 @@ it('restores approved operations and new-product fields from the server without 
   expect(restored?.rows?.[0]).toMatchObject({ mode: 'new', newName: 'New Rice', newSku: 'NEW', stockUnit: 'bag', sellingPrice: '200.00', state: 'confirmation_pending' });
   expect(restored?.rows?.[0].receiptId).toBe(current.rows![0].receiptId);
   expect(bodies().some(body => body.action === 'execute_reviewed')).toBe(false);
+});
+
+it('detects unsynced or unconfirmed local drafts offline without network calls and clears only AI pointers', async () => {
+  expect(await hasUnsyncedStockReviewDraft(scope)).toBe(false);
+
+  const synced = await saveServerStockReview(scope, await initialized());
+  fetchMock.mockClear();
+  expect(await hasUnsyncedStockReviewDraft(scope)).toBe(false);
+  expect(fetchMock).not.toHaveBeenCalled();
+
+  const dirty = await saveStockReview(scope, synced, [{ ...row(), quantity: '9' }]);
+  expect(await hasUnsyncedStockReviewDraft(scope)).toBe(true);
+  expect(fetchMock).not.toHaveBeenCalled();
+
+  const cleanAgain = await saveServerStockReview(scope, dirty);
+  expect(await hasUnsyncedStockReviewDraft(scope)).toBe(false);
+
+  await stageFirstStockLocation(scope, cleanAgain, { id: warehouse, name: 'Main Shop' });
+  expect(await hasUnsyncedStockReviewDraft(scope)).toBe(true);
+
+  const resolved = await resolveFirstStockLocation(scope, (await loadStockReview(scope))!, warehouse);
+  const resynced = await saveServerStockReview(scope, resolved);
+  const previewed = await previewStockSelection(scope, resynced, [0]);
+  await approveStockSelection(scope, previewed);
+  fetchMock.mockClear();
+  expect(await hasUnsyncedStockReviewDraft(scope)).toBe(true);
+  expect(fetchMock).not.toHaveBeenCalled();
+
+  window.localStorage.setItem('trackasuwa.ai.stockJob', job);
+  window.localStorage.setItem(`trackasuwa.ai.price-operation:org:owner:${job}:0`, uid(10));
+  window.localStorage.setItem(`trackasuwa.ai.price-operation:org:owner:${job}:1`, uid(11));
+  window.localStorage.setItem('theme', 'dark');
+  window.localStorage.setItem('TracKasuwa-ui', '{"state":{"theme":"dark"}}');
+  clearAiLocalStoragePointers();
+  expect(window.localStorage.getItem('trackasuwa.ai.stockJob')).toBeNull();
+  expect(window.localStorage.getItem(`trackasuwa.ai.price-operation:org:owner:${job}:0`)).toBeNull();
+  expect(window.localStorage.getItem(`trackasuwa.ai.price-operation:org:owner:${job}:1`)).toBeNull();
+  expect(window.localStorage.getItem('theme')).toBe('dark');
+  expect(window.localStorage.getItem('TracKasuwa-ui')).toBe('{"state":{"theme":"dark"}}');
 });

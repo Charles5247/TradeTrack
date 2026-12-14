@@ -2,6 +2,7 @@ import 'server-only';
 import { z } from 'zod';
 import { STOCK_UNITS } from '@/lib/industries';
 import type { ImportRow } from '@/lib/imports/preview';
+import { GeminiRequestError, type GeminiFailureCode } from './gemini-error';
 import type { AIProvider, BusinessAggregate, Insight } from './types';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
@@ -97,22 +98,7 @@ function draftRows(rows: z.infer<typeof rowSchema>[], invoice = false): ImportRo
 type InputPart = { type: 'text'; text: string } | { type: 'image' | 'audio'; mime_type: string; data: string };
 type InteractionPurpose = 'inventory' | 'stock_photo' | 'invoice_photo' | 'transcription' | 'insights';
 
-const messages = {
-  configuration: 'Gemini is not configured for the selected model. Check the server settings.',
-  busy: 'Gemini is busy or the usage limit was reached. Please try again later.',
-  timeout: 'Gemini took too long to respond. Try a smaller request or retry when connected.',
-  network: 'Gemini is unavailable right now. Please try again when connected.',
-  incomplete: 'Gemini could not finish this response. Try a smaller request.',
-  refused: 'Gemini could not read this source. Try a clearer document or enter the details manually.',
-  invalid: 'Gemini returned an invalid draft. Review your source and try again.',
-} as const;
-type GeminiFailureCode = keyof typeof messages;
-class GeminiRequestError extends Error {
-  constructor(readonly code: GeminiFailureCode) {
-    super(messages[code]);
-    this.name = 'GeminiRequestError';
-  }
-}
+export { GeminiRequestError };
 
 function hasImageSignature(bytes: Buffer, mime: string) {
   switch (mime) {

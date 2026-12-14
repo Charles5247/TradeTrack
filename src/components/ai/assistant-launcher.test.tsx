@@ -3,10 +3,38 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { beforeEach, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ role: 'business_owner', pathname: '/inventory', id: 'owner', organization_id: 'org', status: 'active', load: vi.fn(), create: vi.fn() }));
-vi.mock('@/store', () => ({ useAuthStore: Object.assign(
-  (pick: (value: { user: typeof state }) => unknown) => pick({ user: state }), { getState: () => ({ user: state }) },
-) }));
+const state = vi.hoisted(() => ({
+  role: 'business_owner',
+  pathname: '/inventory',
+  id: 'owner',
+  organization_id: 'org',
+  status: 'active',
+  load: vi.fn(),
+  create: vi.fn(),
+  panelOpen: false,
+  listeners: new Set<() => void>(),
+  setPanelOpen(open: boolean) {
+    state.panelOpen = open;
+    state.listeners.forEach(listener => listener());
+  },
+}));
+vi.mock('@/store', async () => {
+  const ReactMod = await import('react');
+  return {
+    useAuthStore: Object.assign(
+      (pick: (value: { user: typeof state }) => unknown) => pick({ user: state }),
+      { getState: () => ({ user: state }) },
+    ),
+    useUIStore: (pick: (value: { assistantPanelOpen: boolean; setAssistantPanelOpen: (open: boolean) => void }) => unknown) => {
+      const [, forceUpdate] = ReactMod.useReducer((value: number) => value + 1, 0);
+      ReactMod.useEffect(() => {
+        state.listeners.add(forceUpdate);
+        return () => { state.listeners.delete(forceUpdate); };
+      }, []);
+      return pick({ assistantPanelOpen: state.panelOpen, setAssistantPanelOpen: state.setPanelOpen });
+    },
+  };
+});
 vi.mock('@/lib/ai/stock-review-draft', () => ({ loadStockReview: state.load, createStockReview: state.create }));
 vi.mock('next/navigation', () => ({ usePathname: () => state.pathname }));
 vi.mock('@/i18n/text', () => ({ useCopy: () => (value: string) => value }));
@@ -14,6 +42,7 @@ import { AssistantLauncher } from './assistant-launcher';
 
 beforeEach(() => {
   Object.assign(state, { role: 'business_owner', pathname: '/inventory', id: 'owner', organization_id: 'org', status: 'active' });
+  state.panelOpen = false;
   state.load.mockReset(); state.create.mockReset(); window.localStorage.clear();
 });
 
@@ -99,4 +128,42 @@ it.each(['role', 'status'] as const)('does not adopt a generated job after the c
     } });
     expect(window.localStorage.getItem('trackasuwa.ai.stockJob')).toBeNull();
   } finally { await act(() => root.unmount()); vi.unstubAllGlobals(); }
+});
+
+it('hides floating launcher on /assistant and coordinates mobile header docking with 16px textarea', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const host = document.createElement('div');
+  const headerTrigger = document.createElement('button');
+  headerTrigger.type = 'button';
+  headerTrigger.setAttribute('data-assistant-header-trigger', '');
+  document.body.append(headerTrigger, host);
+  const root = createRoot(host);
+  const matchMediaMock = vi.fn().mockReturnValue({ matches: false });
+  Object.defineProperty(window, 'matchMedia', { configurable: true, value: matchMediaMock });
+  try {
+    state.pathname = '/assistant';
+    state.panelOpen = true;
+    await act(() => root.render(<AssistantLauncher />));
+    expect(host.innerHTML).toBe('');
+    expect(state.panelOpen).toBe(false);
+
+    state.pathname = '/inventory';
+    await act(() => root.render(<AssistantLauncher />));
+    const floatingTrigger = host.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+    expect(floatingTrigger.className).toContain('hidden lg:flex');
+
+    await act(async () => { state.setPanelOpen(true); });
+    const dialog = host.querySelector('[role="dialog"]')!;
+    expect(dialog).not.toBeNull();
+    const textarea = dialog.querySelector('textarea')!;
+    expect(textarea.className).toContain('text-base md:text-sm');
+
+    await act(() => dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(headerTrigger);
+  } finally {
+    await act(() => root.unmount());
+    headerTrigger.remove();
+    host.remove();
+  }
 });

@@ -106,7 +106,7 @@ function InvoiceOrderWorkspace({ enabled, ownerId, organizationId }: {
       <Input className="mt-1" type="file" accept="image/jpeg,image/png,image/webp" onChange={event => { setFile(event.target.files?.[0] || null); setComparison(null); }} />
     </label>
     <Button disabled={!enabled || !order || !file || busy} onClick={() => void review()}>{copy(busy ? 'Reading invoice...' : 'Compare invoice')}</Button>
-    {error && <p role="alert" className="text-destructive">{error}</p>}
+    {error && <p role="alert" className="text-[var(--c-danger-ink)]">{error}</p>}
     {comparison && <div className="space-y-3" role="status">
       <p className="font-medium">{comparison.order.supplier?.name || 'Supplier'} · {comparison.matched.length} {copy('invoice lines')}</p>
       <p className="text-sm">{copy('Invoice line total')}: {comparison.invoiceValue === null ? copy('Cannot calculate until every quantity and cost is checked') : `₦${comparison.invoiceValue.toLocaleString()}`} · {copy('Outstanding PO value at ordered prices')}: ₦{comparison.orderOutstandingValue.toLocaleString()}</p>
@@ -114,7 +114,7 @@ function InvoiceOrderWorkspace({ enabled, ownerId, organizationId }: {
         <strong>{line.name || `${copy('Invoice line')} ${line.index + 1}`}</strong> · {line.sku || copy('No SKU')}<br />
         {copy('Invoice')}: {line.quantity ?? '?'} × ₦{line.unitCost?.toLocaleString() ?? '?'} · {copy('PO remaining')}: {line.remaining ?? copy('No match')}
         {line.costDifference !== null && <span> · {copy('Unit buying cost change')}: {line.costDifference > 0 ? '+' : ''}₦{line.costDifference.toLocaleString()}</span>}
-        {line.issues.length > 0 && <ul className="mt-1 list-disc pl-5 text-destructive">{line.issues.map(issue => <li key={issue}>{copy(issue)}</li>)}</ul>}
+        {line.issues.length > 0 && <ul className="mt-1 list-disc pl-5 text-[var(--c-danger-ink)]">{line.issues.map(issue => <li key={issue}>{copy(issue)}</li>)}</ul>}
       </article>)}
       {comparison.short.map(line => <p key={line.name} className="text-sm">{line.name}: {line.remaining - line.onInvoice} {copy('units still outstanding on the PO')}.</p>)}
       <p className="text-sm font-medium">{copy('Verify physical delivery, units and the invoice grand total before receiving stock. Use the purchase order screen for the existing full-order receipt; partial or changed-cost invoices need a dedicated receipt action.')}</p>

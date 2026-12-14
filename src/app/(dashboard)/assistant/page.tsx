@@ -8,8 +8,8 @@ import { NativeSelect } from '@/components/ui/native-select';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
-  ArrowRight, Bell, ChartNoAxesColumnIncreasing, Check, ChevronRight, ClipboardList,
-  Clock3, FileText, Package, ReceiptText, Upload, Users, WifiOff, X,
+  ArrowLeft, ArrowRight, Bell, ChartNoAxesColumnIncreasing, Check, ChevronRight, ClipboardList,
+  Clock3, FileText, Package, ReceiptText, Upload, Users, WifiOff,
 } from 'lucide-react';
 import styles from './guided-workspace.module.css';
 import { AccessGuard } from '@/components/shared/access-guard';
@@ -330,7 +330,7 @@ function AssistantWorkspace({ scope }: { scope: StockReviewScope }) {
           {screen === 'history' && <p>{copy('Pick up a receiving review saved on this device.')}</p>}
         </div>
         {screen !== 'overview' && <Button variant="ghost" className={styles.back} aria-label={copy('Back to overview')} onClick={() => navigate('overview')}>
-          <X aria-hidden="true" /><span>{copy('Back to overview')}</span>
+          <ArrowLeft aria-hidden="true" /><span>{copy('Back to overview')}</span>
         </Button>}
       </header>}
 
@@ -412,7 +412,7 @@ function AssistantWorkspace({ scope }: { scope: StockReviewScope }) {
       </div>}
 
       {(screen === 'inventory' || screen === 'history') && draftError && <div className={styles.notice}>
-        <p role="alert" className="text-destructive">{copy(draftError)}</p>
+        <p role="alert" className="text-[var(--c-danger-ink)]">{copy(draftError)}</p>
         <Button variant="outline" disabled={draftLoading} onClick={() => { setDraftLoading(true); setDraftError(''); void restoreDraft(); }}>
           {copy('Try opening saved review again')}
         </Button>

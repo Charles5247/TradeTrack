@@ -20,16 +20,16 @@ const badgeVariants = cva(
         default: 'border-primary bg-primary text-primary-foreground',
         secondary: 'border-border bg-muted text-muted-foreground',
         destructive:
-          'border-[color-mix(in_oklch,var(--c-danger),transparent_70%)] bg-[color-mix(in_oklch,var(--c-danger),transparent_85%)] text-[var(--c-danger)]',
+          'border-[color-mix(in_oklch,var(--c-danger),transparent_70%)] bg-[color-mix(in_oklch,var(--c-danger),transparent_85%)] text-[var(--c-danger-ink)]',
         outline: 'border-border bg-transparent text-foreground',
         success:
-          'border-[color-mix(in_oklch,var(--c-success),transparent_70%)] bg-[color-mix(in_oklch,var(--c-success),transparent_85%)] text-[var(--c-success)]',
+          'border-[color-mix(in_oklch,var(--c-success),transparent_70%)] bg-[color-mix(in_oklch,var(--c-success),transparent_85%)] text-[var(--c-success-ink)]',
         warning:
-          'border-[color-mix(in_oklch,var(--c-warn),transparent_70%)] bg-[color-mix(in_oklch,var(--c-warn),transparent_85%)] text-[var(--c-warn)]',
+          'border-[color-mix(in_oklch,var(--c-warn),transparent_70%)] bg-[color-mix(in_oklch,var(--c-warn),transparent_85%)] text-[var(--c-warn-ink)]',
         info:
           'border-[color-mix(in_oklch,var(--c-info),transparent_70%)] bg-[color-mix(in_oklch,var(--c-info),transparent_85%)] text-[var(--c-info)]',
         pending:
-          'border-[color-mix(in_oklch,var(--c-warn),transparent_70%)] bg-[color-mix(in_oklch,var(--c-warn),transparent_85%)] text-[var(--c-warn)]',
+          'border-[color-mix(in_oklch,var(--c-warn),transparent_70%)] bg-[color-mix(in_oklch,var(--c-warn),transparent_85%)] text-[var(--c-warn-ink)]',
       },
     },
     defaultVariants: {

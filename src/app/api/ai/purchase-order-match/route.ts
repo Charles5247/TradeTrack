@@ -2,6 +2,8 @@ import { apiContext } from '@/lib/auth/api-context';
 import { hasAIEntitlement } from '@/lib/ai/entitlement';
 import { matchInvoiceToOrder } from '@/lib/ai/purchase-order-match';
 import { assertExpectedAccount } from '@/lib/auth/expected-account';
+import { sameRequestOrigin } from '@/lib/auth/same-origin';
+import { AIApiError, toAIApiErrorResponse } from '@/lib/ai/api-error';
 import { reviewSnapshotSchema } from '@/lib/ai/stock-review-contract';
 import { z } from 'zod';
 
@@ -15,33 +17,42 @@ const orderSchema = z.object({ id: z.string(), supplier: z.object({ name: z.stri
   })),
 });
 
-async function context() {
+async function context(request: Request) {
+  if (!sameRequestOrigin(request)) {
+    throw new AIApiError(403, 'FORBIDDEN', 'Open invoice comparison from this application.');
+  }
   const ctx = await apiContext(['business_owner']);
   const db = ctx.db;
   const { data, error } = await db.rpc('verify_business_subscription');
-  if (error || !data || !hasAIEntitlement(data)) throw new Error('AI is not active for this business.');
+  if (error) {
+    throw new AIApiError(503, 'AI_UNAVAILABLE', 'Could not verify assistant access right now.');
+  }
+  if (!data || !hasAIEntitlement(data)) {
+    throw new AIApiError(403, 'AI_ENTITLEMENT_REQUIRED', 'AI is not active for this business.');
+  }
+  assertExpectedAccount(request, ctx.profile);
   return { ...ctx, db };
 }
 
 export async function GET(request: Request) {
   try {
-    const { db, org, profile } = await context();
-    assertExpectedAccount(request, profile);
+    const { db, org } = await context(request);
     const { data, error } = await db.from('purchase_orders')
       .select('id,status,created_at,supplier:suppliers(name)')
       .eq('organization_id', org).eq('status', 'sent')
       .order('created_at', { ascending: false }).limit(100);
-    if (error) throw error;
+    if (error) throw new AIApiError(503, 'AI_UNAVAILABLE', 'Could not load purchase orders right now.');
     return Response.json({ orders: data || [] });
   } catch (cause) { return failure(cause); }
 }
 
 export async function POST(request: Request) {
   try {
-    const { db, org, profile } = await context();
-    assertExpectedAccount(request, profile);
+    const { db, org, profile } = await context(request);
     const body = await request.json();
-    if (!uuid.test(body.job) || !uuid.test(body.order)) throw new Error('Choose a valid invoice draft and sent purchase order.');
+    if (!body || typeof body !== 'object' || !uuid.test(body.job) || !uuid.test(body.order)) {
+      throw new AIApiError(400, 'INVALID_REQUEST', 'Choose a valid invoice draft and sent purchase order.');
+    }
     const [{ data: job, error: jobError }, { data: order, error: orderError }] = await Promise.all([
       db.from('ai_jobs').select('id,result,status,kind').eq('id', body.job)
         .eq('organization_id', org).eq('user_id', profile.id).single(),
@@ -49,9 +60,16 @@ export async function POST(request: Request) {
         .select('id,status,organization_id,supplier:suppliers(name),purchase_order_items(id,product_id,quantity_ordered,quantity_received,unit_cost,product:products(name,sku,stock_unit))')
         .eq('id', body.order).eq('organization_id', org).eq('status', 'sent').single(),
     ]);
+    if ((jobError && jobError.code !== 'PGRST116') || (orderError && orderError.code !== 'PGRST116')) {
+      throw new AIApiError(503, 'AI_UNAVAILABLE', 'Could not compare the invoice right now.');
+    }
     const parsedJob = invoiceSchema.safeParse(job);
-    if (jobError || !parsedJob.success) throw new Error('Ready invoice draft not found. Upload the invoice again.');
-    if (orderError || !order) throw new Error('Sent purchase order not found in your business.');
+    if (jobError || !parsedJob.success) {
+      throw new AIApiError(400, 'INVALID_REQUEST', 'Ready invoice draft not found. Upload the invoice again.');
+    }
+    if (orderError || !order) {
+      throw new AIApiError(400, 'INVALID_REQUEST', 'Sent purchase order not found in your business.');
+    }
     const parsedOrder = orderSchema.parse(order);
     return Response.json({ order: { id: parsedOrder.id, supplier: parsedOrder.supplier },
       ...matchInvoiceToOrder(parsedJob.data.result.rows, parsedOrder.purchase_order_items) });
@@ -59,5 +77,5 @@ export async function POST(request: Request) {
 }
 
 function failure(cause: unknown) {
-  return Response.json({ error: cause instanceof Error ? cause.message : 'Could not compare the invoice' }, { status: 400 });
+  return toAIApiErrorResponse(cause, 'Could not compare the invoice right now.');
 }

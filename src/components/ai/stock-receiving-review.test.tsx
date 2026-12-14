@@ -567,3 +567,15 @@ it('does not offer a raw legacy retry and is honest when the original source fil
   const { host } = await mount(); expect(host.textContent).toContain('original file or text is unavailable');
   expect(host.textContent).toContain('older receipt can only be checked'); expect(Array.from(host.querySelectorAll('button')).some(item => item.textContent === 'Retry same receipt')).toBe(false);
 });
+it('uses ArrowLeft instead of X on the Back to overview button', async () => {
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
+  mounted.add({ host, root });
+  const onBack = vi.fn();
+  await act(async () => { root.render(<StockReceivingReview job="job" rows={sourceRows} onBackToOverview={onBack} />); });
+  const backButton = button(host, 'Back to overview');
+  const svg = backButton.querySelector('svg')!;
+  expect(svg.getAttribute('class')).toContain('lucide-arrow-left');
+  expect(svg.getAttribute('class')).not.toContain('lucide-x');
+  await act(async () => { backButton.click(); });
+  expect(onBack).toHaveBeenCalledOnce();
+});

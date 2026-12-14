@@ -96,18 +96,20 @@ beforeAll(async () => {
     CREATE POLICY fixture_client_movement ON public.inventory_movements FOR INSERT TO authenticated
       WITH CHECK (organization_id=public.get_user_org_id());
     ${ledger[0]}`);
+  await db.exec(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='service_role') THEN CREATE ROLE service_role; END IF; END $$;`);
   // The real domain helpers are required: do not substitute a fake receipt.
   for (const migration of ['20261108090000_purchase_cost_history.sql', '20261108160000_ai_owner_access.sql',
     '20261115120000_ai_stock_intake_receipts.sql', '20261115130000_ai_new_product_intake.sql',
     '20261116080912_ai_stock_review_approvals.sql', '20261124120001_default_ai_stock_review_expiry.sql',
     '20261127122000_ai_stock_delivery_identity.sql', '20261127173658_canonical_ai_stock_movements.sql',
-    '20261129120000_ai_stock_review_duplicate_resolution.sql', '20261130094129_ai_stock_review_deferred_duplicate.sql']) {
+    '20261129120000_ai_stock_review_duplicate_resolution.sql', '20261130094129_ai_stock_review_deferred_duplicate.sql',
+    '20261130180000_ai_config_rls_and_source_purge.sql']) {
     if (migration === '20261116080912_ai_stock_review_approvals.sql') {
       await db.exec('GRANT ALL ON public.ai_jobs,public.ai_stock_receipts TO authenticated,anon;');
     }
     await db.exec(readFileSync(`supabase/migrations/${migration}`, 'utf8'));
   }
-}, 120000);
+}, 240000);
 beforeEach(async () => { await db.exec(`BEGIN; SELECT set_config('test.uid','${owner}',false);`); });
 afterEach(async () => { await db.exec('ROLLBACK; RESET ROLE;'); });
 afterAll(async () => { await db?.close(); });
@@ -556,3 +558,92 @@ it('applies active Owner and original-approver isolation to direct receipt SELEC
     FROM unnest(ARRAY['INSERT','UPDATE','DELETE','TRUNCATE']) permission`);
   expect(grants.rows.every(grant => grant.allowed === false)).toBe(true);
 });
+
+it('purges closed source_text after N days via service_role while keeping source_hash, receipts, and immutability', async () => {
+  const thirdJob = '50000000-0000-0000-0000-000000000003';
+  await makeJob(1, 'stock_intake', 'Open job secret text', job);
+  await makeJob(1, 'stock_intake', 'Recent closed secret text', nextJob);
+  await save([row()], null, nextJob);
+  expect((await execute(await approve(await preview([0], 1, nextJob), nextJob), 0, nextJob)).status).toBe('completed');
+  await rpc('close_ai_stock_review', [nextJob, 1]);
+  await db.query(`UPDATE public.ai_jobs SET review_closed_at = clock_timestamp() - interval '10 days' WHERE id = $1`, [nextJob]);
+
+  await makeJob(1, 'stock_intake', 'Old closed secret text', thirdJob);
+  await save([row(0, { product_id: product2, name: 'Oil', sku: 'OIL', stock_unit: 'bottle' })], null, thirdJob);
+  expect((await execute(await approve(await preview([0], 1, thirdJob), thirdJob), 0, thirdJob)).status).toBe('completed');
+  await rpc('close_ai_stock_review', [thirdJob, 1]);
+  await db.query(`UPDATE public.ai_jobs SET review_closed_at = clock_timestamp() - interval '31 days' WHERE id = $1`, [thirdJob]);
+
+  const expectedHash = createHash('sha256').update('Old closed secret text').digest('hex');
+
+  await db.exec('SAVEPOINT direct_null_source;');
+  try {
+    await expect(db.query(`UPDATE public.ai_jobs SET source_text = NULL WHERE id = $1`, [thirdJob])).rejects.toThrow('immutable');
+  } finally {
+    await db.exec('ROLLBACK TO SAVEPOINT direct_null_source; RELEASE SAVEPOINT direct_null_source;');
+  }
+
+  const privileges = await db.query<{ anon_exec: boolean; auth_exec: boolean }>(`SELECT
+    has_function_privilege('anon','public.purge_closed_ai_stock_sources(integer)','EXECUTE') AS anon_exec,
+    has_function_privilege('authenticated','public.purge_closed_ai_stock_sources(integer)','EXECUTE') AS auth_exec`);
+  expect(privileges.rows[0]).toEqual({ anon_exec: false, auth_exec: false });
+  await expect(rpc('purge_closed_ai_stock_sources', [30])).rejects.toThrow(/permission denied/);
+
+  await db.exec('SAVEPOINT purge_invalid; SET LOCAL ROLE service_role;');
+  try {
+    await expect(db.query('SELECT public.purge_closed_ai_stock_sources(0)')).rejects.toThrow('INVALID_RETENTION_DAYS');
+  } finally {
+    await db.exec('ROLLBACK TO SAVEPOINT purge_invalid; RELEASE SAVEPOINT purge_invalid; RESET ROLE;');
+  }
+
+  let purged = 0;
+  await db.exec('SET LOCAL ROLE service_role;');
+  try {
+    purged = (await db.query<{ count: number }>('SELECT public.purge_closed_ai_stock_sources(30) AS count')).rows[0].count;
+  } finally {
+    await db.exec('RESET ROLE;');
+  }
+  expect(purged).toBe(1);
+
+  const jobs = await db.query<{ id: string; source_text: string | null; source_hash: string }>(
+    `SELECT id, source_text, source_hash FROM public.ai_jobs WHERE id IN ($1, $2, $3) ORDER BY id`,
+    [job, nextJob, thirdJob],
+  );
+  expect(jobs.rows).toEqual([
+    { id: job, source_text: 'Open job secret text', source_hash: expect.any(String) },
+    { id: nextJob, source_text: 'Recent closed secret text', source_hash: expect.any(String) },
+    { id: thirdJob, source_text: null, source_hash: expectedHash },
+  ]);
+  expect((await db.query('SELECT id FROM public.ai_stock_receipts WHERE job_id = $1', [thirdJob])).rows).toHaveLength(1);
+  const closedSnapshot = reviewSnapshotSchema.parse(await rpc('get_ai_stock_review', [thirdJob]));
+  expect(closedSnapshot.source).toMatchObject({ text: null, evidence_available: false, hash: expectedHash });
+  expect((await db.query('SELECT 1 FROM track_private.ai_source_purge_context')).rows).toHaveLength(0);
+}, 30000);
+
+it('raises the AI new-product trial limit to 2000 products', async () => {
+  await db.exec(`UPDATE public.subscriptions SET status = 'trial' WHERE organization_id = '${org}';
+    CREATE OR REPLACE FUNCTION public.verify_business_subscription() RETURNS jsonb LANGUAGE sql STABLE AS $$
+      SELECT jsonb_build_object('organization_id',u.organization_id,'active',true,
+        'server_time',statement_timestamp(),'trial_ends_at',s.expires_at,'plan_id',s.plan_id,'valid_until',s.expires_at)
+      FROM public.users u LEFT JOIN public.subscriptions s ON s.organization_id=u.organization_id WHERE u.id=auth.uid()
+    $$;
+    INSERT INTO public.products(organization_id, name, sku, stock_unit, cost_price, selling_price)
+    SELECT '${org}', 'Bulk ' || g, 'BULK-' || g, 'piece', 10, 20 FROM generate_series(1, 1500) g;`);
+
+  await makeJob(1, 'stock_intake', 'Trial 1503,2,100.00', job);
+  await save([newRow(0, { name: 'Trial Product 1503', sku: 'TRIAL-1503' })], null, job);
+  expect((await execute(await approve(await preview([0], 1, job), job), 0, job)).status).toBe('completed');
+
+  await db.exec(`INSERT INTO public.products(organization_id, name, sku, stock_unit, cost_price, selling_price)
+    SELECT '${org}', 'Bulk ' || g, 'BULK-' || g, 'piece', 10, 20 FROM generate_series(1504, 2000) g;`);
+  const cappedCount = Number((await db.query<{ count: string }>(`SELECT count(*) FROM public.products WHERE organization_id = $1`, [org])).rows[0].count);
+  expect(cappedCount).toBe(2000);
+
+  await makeJob(1, 'stock_intake', 'Trial 2001,2,100.00', nextJob);
+  await save([newRow(0, { name: 'Trial Product 2001', sku: 'TRIAL-2001' })], null, nextJob);
+  expect(await execute(await approve(await preview([0], 1, nextJob), nextJob), 0, nextJob)).toMatchObject({
+    status: 'no_effect',
+    code: 'BUSINESS_RULE_REJECTED',
+  });
+  expect(Number((await db.query<{ count: string }>(`SELECT count(*) FROM public.products WHERE organization_id = $1`, [org])).rows[0].count)).toBe(2000);
+}, 30000);

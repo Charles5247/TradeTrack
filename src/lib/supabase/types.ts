@@ -51,6 +51,66 @@ export type Database = {
         Update: never;
         Relationships: [];
       };
+      cash_up_closes: {
+        Row: {
+          id: string;
+          organization_id: string;
+          cashier_id: string;
+          opened_at: string;
+          closed_at: string;
+          expected: Record<string, number>;
+          counted: Record<string, number>;
+          variance: Record<string, number>;
+          reason: string;
+          signed_by: string;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          organization_id: string;
+          cashier_id: string;
+          opened_at: string;
+          closed_at?: string;
+          expected: Record<string, number>;
+          counted: Record<string, number>;
+          variance: Record<string, number>;
+          reason: string;
+          signed_by: string;
+          created_at?: string;
+        };
+        Update: Partial<Database["public"]["Tables"]["cash_up_closes"]["Insert"]>;
+        Relationships: [];
+      };
+      historical_sales: {
+        Row: {
+          id: string;
+          organization_id: string;
+          import_batch_id: string;
+          invoice_number: string;
+          sold_at: string;
+          total: number;
+          amount_paid: number;
+          payment_method: string;
+          status: "active" | "reversed";
+          imported: boolean;
+          created_at: string;
+        };
+        Insert: {
+          id: string;
+          organization_id: string;
+          import_batch_id: string;
+          invoice_number: string;
+          sold_at: string;
+          total: number;
+          amount_paid: number;
+          payment_method: string;
+          status?: "active" | "reversed";
+          imported?: boolean;
+          created_at?: string;
+        };
+        Update: Partial<Database["public"]["Tables"]["historical_sales"]["Insert"]>;
+        Relationships: [];
+      };
       sale_reset_tombstones: {
         Row: { sale_id: string; organization_id: string; created_at: string };
         Insert: { sale_id: string; organization_id: string; created_at?: string };
@@ -1102,6 +1162,7 @@ export type Database = {
         Returns: unknown;
       };
       close_ai_stock_review: { Args: { p_job_id: string; p_expected_revision: number | null }; Returns: unknown };
+      purge_closed_ai_stock_sources: { Args: { p_retention_days?: number }; Returns: number };
       receive_stock_at_cost: { Args: { p_receipt_id: string; p_product_id: string; p_warehouse_id: string; p_quantity: number; p_unit_cost: number; p_notes?: string | null }; Returns: number };
       create_warehouse_memo: { Args: { p_warehouse: string; p_direction: string; p_reference: string; p_items: Array<{ product_id: string; quantity: number }>; p_send?: boolean }; Returns: string };
       edit_warehouse_memo_draft: { Args: { p_memo: string; p_warehouse: string; p_direction: string; p_reference: string; p_items: Array<{ product_id: string; quantity: number }> }; Returns: void };
@@ -1109,6 +1170,7 @@ export type Database = {
       submit_warehouse_memo: { Args: { p_memo: string; p_items: Array<{ product_id: string; quantity: number }> }; Returns: void };
       review_warehouse_memo: { Args: { p_memo: string; p_items: Array<{ product_id: string; quantity: number }>; p_reason: string }; Returns: void };
       reverse_financial_sale: { Args: { target: string; reversal_kind: string; reversal_reason: string }; Returns: string };
+      close_cash_up: { Args: { cashier: string; opened: string; counted_values: Record<string, number>; close_reason: string }; Returns: string };
       reverse_unapplied_duplicate_sale: { Args: { target: string; reversal_reason: string }; Returns: string };
       apply_sale_stock: { Args: { p_sale_id: string }; Returns: number };
       get_marketing_traction: { Args: Record<string, never>; Returns: Record<string, unknown> };
