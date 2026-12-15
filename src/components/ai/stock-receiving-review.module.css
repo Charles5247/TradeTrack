@@ -3,8 +3,8 @@
   --review-tint: color-mix(in srgb, var(--primary) 9%, var(--card));
   --review-warn: color-mix(in srgb, var(--c-warn) 12%, var(--card));
   --review-good: color-mix(in srgb, var(--c-success) 12%, var(--card));
-  --review-warn-ink: color-mix(in srgb, var(--c-warn) 48%, var(--foreground));
-  --review-good-ink: color-mix(in srgb, var(--c-success) 38%, var(--foreground));
+  --review-warn-ink: var(--c-warn-ink);
+  --review-good-ink: var(--c-success-ink);
   min-width: 0;
   color: var(--foreground);
   container: stock-receiving / inline-size;
@@ -137,7 +137,7 @@
 
 .notice[data-tone='error'] {
   background: color-mix(in srgb, var(--destructive) 7%, var(--card));
-  color: var(--destructive);
+  color: var(--c-danger-ink);
 }
 
 .recovery {
@@ -383,7 +383,8 @@
 
 .itemSelection {
   display: grid;
-  flex: 0 0 40px;
+  flex: 0 0 44px;
+  min-width: 44px;
   min-height: 44px;
   place-items: center;
 }
@@ -537,7 +538,7 @@
 
 .rowError {
   margin-top: 8px;
-  color: var(--destructive);
+  color: var(--c-danger-ink);
   font-size: 0.85rem;
 }
 
@@ -893,7 +894,7 @@
 }
 
 .resultLines p.rowError {
-  color: var(--destructive);
+  color: var(--c-danger-ink);
 }
 
 .resultActions {
@@ -911,6 +912,10 @@
 
   .sourcePane {
     display: none;
+  }
+
+  .review :is(input, select, textarea) {
+    font-size: 1rem;
   }
 }
 
@@ -982,10 +987,6 @@
   .itemFields,
   .matchFields {
     gap: 12px;
-  }
-
-  .matchFields :is(input, select) {
-    font-size: 1rem;
   }
 
   .approvalIntro {

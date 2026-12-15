@@ -44,7 +44,32 @@ it('rejects a changed account before retrieving an old invoice or order', async 
   const response = await POST(new Request('http://localhost/api/ai/purchase-order-match', {
     method: 'POST', headers: { 'X-Track-Expected-Owner': 'previous-owner' }, body: '{}',
   }));
-  expect(response.status).toBe(400);
-  expect((await response.json()).error).toContain('ACCOUNT_CHANGED');
+  expect(response.status).toBe(409);
+  expect((await response.json()).code).toBe('ACCOUNT_CHANGED');
   expect(mock.from).not.toHaveBeenCalled();
+});
+
+it.each<Record<string, string>>([
+  { Origin: 'https://foreign.example', Host: 'localhost' },
+  { 'Sec-Fetch-Site': 'cross-site' },
+])('blocks cross-origin GET and POST requests before authentication: %j', async headers => {
+  expect((await GET(new Request('http://localhost/api/ai/purchase-order-match', { headers }))).status).toBe(403);
+  expect((await POST(new Request('http://localhost/api/ai/purchase-order-match', { method: 'POST', headers, body: '{}' }))).status).toBe(403);
+  expect(mock.context).not.toHaveBeenCalled();
+});
+
+it('maps auth, entitlement, and database errors without leaking raw messages', async () => {
+  mock.context.mockRejectedValueOnce(new Error('Sign in required'));
+  expect((await GET(new Request('http://localhost/api/ai/purchase-order-match'))).status).toBe(401);
+
+  mock.context.mockRejectedValueOnce(new Error('Permission denied'));
+  expect((await POST(new Request('http://localhost/api/ai/purchase-order-match', { method: 'POST', body: '{}' }))).status).toBe(403);
+
+  mock.rpc.mockResolvedValueOnce({ data: { active: true, plan_id: PLAN_ORDER[0], server_time: '2026-11-15' }, error: null });
+  expect((await GET(new Request('http://localhost/api/ai/purchase-order-match'))).status).toBe(403);
+
+  mock.from.mockReturnValueOnce(query({ data: null, error: { code: '42P01', message: 'pg_internal_secret_detail' } }));
+  const failure = await GET(new Request('http://localhost/api/ai/purchase-order-match'));
+  expect(failure.status).toBe(503);
+  expect(JSON.stringify(await failure.json())).not.toContain('pg_internal_secret_detail');
 });

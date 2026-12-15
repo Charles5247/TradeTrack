@@ -31,7 +31,8 @@ beforeAll(async () => {
     ALTER TABLE public.products ADD COLUMN updated_at timestamptz NOT NULL DEFAULT clock_timestamp();`);
   for (const migration of ['20261108090000_purchase_cost_history.sql', '20261108160000_ai_owner_access.sql',
     '20261115120000_ai_stock_intake_receipts.sql', '20261115130000_ai_new_product_intake.sql',
-    '20261116080912_ai_stock_review_approvals.sql', '20261123135156_ai_existing_product_price_approval.sql']) {
+    '20261116080912_ai_stock_review_approvals.sql', '20261123135156_ai_existing_product_price_approval.sql',
+    '20261130180000_ai_config_rls_and_source_purge.sql']) {
     await db.exec(readFileSync(`supabase/migrations/${migration}`, 'utf8'));
   }
 }, 120000);
@@ -158,4 +159,21 @@ it('rolls back the selling-price update when its audit cannot be recorded', asyn
   await expect(call('approve', { digest: review.reviewDigest })).rejects.toThrow('fail_test_audit');
   expect(await price()).toBe('170.00');
   expect((await call('status')).status).toBe('prepared');
+});
+
+it('falls back to a 600-second TTL when organizations.settings omits ai_stock_review_ttl_seconds and rejects invalid values', async () => {
+  await db.query('UPDATE public.organizations SET settings = $1 WHERE id = $2', [{}, org]);
+  const before = (await db.query<{ now: string }>('SELECT clock_timestamp()::text AS now')).rows[0].now;
+  const review = await call('prepare');
+  const timing = await db.query<{ correct: boolean }>(
+    `SELECT $1::timestamptz BETWEEN $2::timestamptz + interval '600 seconds'
+      AND clock_timestamp() + interval '600 seconds' AS correct`,
+    [review.expiresAt, before],
+  );
+  expect(timing.rows[0].correct).toBe(true);
+
+  for (const bad of [null, 59, 3601]) {
+    await db.query('UPDATE public.organizations SET settings = $1 WHERE id = $2', [{ ai_stock_review_ttl_seconds: bad }, org]);
+    await expect(call('prepare', { id: '90000000-0000-0000-0000-000000000099' })).rejects.toThrow('PRICE_NOT_CONFIGURED');
+  }
 });

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { apiContext } from '@/lib/auth/api-context';
 import type { Database } from '@/lib/supabase/types';
 import { assertExpectedAccount } from '@/lib/auth/expected-account';
+import { sameRequestOrigin } from '@/lib/auth/same-origin';
 import {
   reviewActionSchema, reviewSnapshotSchema, serverReviewSchema,
   selectionSchema, approvalSchema, executionSchema, stockReviewIdSchema,
@@ -10,31 +11,159 @@ import {
 type ReviewFunction = 'get_ai_stock_review' | 'save_ai_stock_review' | 'preview_ai_stock_selection'
   | 'approve_ai_stock_selection' | 'execute_ai_stock_selection_row' | 'close_ai_stock_review';
 
-function sameRequestOrigin(request: Request) {
-  const origin = request.headers.get('origin');
-  if (!origin) return true; // Authenticated non-browser API clients still use the same RPC checks.
-  try {
-    const internal = new URL(request.url);
-    // Next can normalise the internal URL to localhost. Host retains the actual
-    // browser-facing authority. Do not trust a caller's forwarded-host override.
-    const external = new URL(`${internal.protocol}//${request.headers.get('host') || internal.host}`);
-    const supplied = new URL(origin);
-    return !external.username && !external.password && external.pathname === '/' && !external.search && !external.hash
-      && !supplied.username && !supplied.password && supplied.pathname === '/'
-      && !supplied.search && !supplied.hash && supplied.origin === external.origin;
-  } catch { return false; }
+class StockReviewApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'StockReviewApiError';
+  }
+}
+
+const UNAVAILABLE_MESSAGE = 'Could not confirm this stock review right now. Keep your draft and try again.';
+
+const ALLOWED_REVIEW_RPC_ERRORS: Record<string, { status: number; message: string }> = {
+  STOCK_REVIEW_FORBIDDEN: {
+    status: 403,
+    message: 'Only an entitled business owner can review or apply stock.',
+  },
+  REVISION_CONFLICT: {
+    status: 409,
+    message: 'This stock review changed on your account. Reload the saved review before continuing.',
+  },
+  STOCK_REVIEW_CONFLICT: {
+    status: 409,
+    message: 'This stock review is already in conflict. Reload and try again.',
+  },
+  DELIVERY_ALREADY_RECEIVED: {
+    status: 409,
+    message: 'This delivery reference is already in use. Check the original review or receipt before receiving stock.',
+  },
+  DELIVERY_REFERENCE_REQUIRED: {
+    status: 409,
+    message: 'These source contents match another review with an approval or receipt. Check the original before continuing. If this is a different delivery, enter its own delivery reference.',
+  },
+  DELIVERY_DISTINCT_CONFIRMATION_REQUIRED: {
+    status: 409,
+    message: 'These source contents match another review with an approval or receipt. Confirm this is a different physical delivery before using its own delivery reference.',
+  },
+  DELIVERY_REFERENCE_CHANGED: {
+    status: 409,
+    message: 'Use the original delivery reference to receive the remaining items in this review.',
+  },
+  STOCK_REVIEW_NOT_FOUND: {
+    status: 400,
+    message: 'Stock review or selection not found. Reload to check its current status.',
+  },
+  STOCK_REVIEW_INVALID: {
+    status: 400,
+    message: 'Check the stock review rows and duplicate resolutions before saving.',
+  },
+  REVIEW_NOT_READY: {
+    status: 400,
+    message: 'Resolve product, destination, whole quantity, and buying cost before continuing.',
+  },
+  REVIEW_NOT_CONFIRMED: {
+    status: 400,
+    message: 'Stock review was not confirmed. Keep the original review and check its status.',
+  },
+  SOURCE_EVIDENCE_REQUIRED: {
+    status: 400,
+    message: 'Resubmit the source before saving a new reviewed receipt.',
+  },
+  COMPLETED_ROW_IMMUTABLE: {
+    status: 400,
+    message: 'A saved receipt cannot be edited.',
+  },
+  DUPLICATE_PRODUCT_ROWS: {
+    status: 400,
+    message: 'Clarify repeated product lines before receiving stock.',
+  },
+  DUPLICATE_RESOLUTION_REQUIRED: {
+    status: 400,
+    message: 'Resolve duplicate product rows before continuing.',
+  },
+  DELIVERY_REFERENCE_INVALID: {
+    status: 400,
+    message: 'Enter the delivery reference on one line using up to 120 characters.',
+  },
+  APPROVAL_POLICY_NOT_CONFIGURED: {
+    status: 400,
+    message: 'Configure an approved review expiry before applying stock.',
+  },
+  SELECTION_MISMATCH: {
+    status: 400,
+    message: 'Review the exact server selection before approving.',
+  },
+  APPROVAL_EXPIRED: {
+    status: 400,
+    message: 'This approval expired. Prepare a fresh review.',
+  },
+  ALREADY_COMPLETED: {
+    status: 400,
+    message: 'This source row already has a receipt.',
+  },
+  UNRESOLVED_OPERATIONS: {
+    status: 400,
+    message: 'Check or resolve approved receipts before closing this review.',
+  },
+  EXISTING_VALUATION_REVIEW_REQUIRED: {
+    status: 400,
+    message: 'Review the existing zero-cost stock valuation before receiving.',
+  },
+  IDEMPOTENCY_CONFLICT: {
+    status: 400,
+    message: 'This row has different saved effects. Reload the review to check its status.',
+  },
+  APPROVAL_REQUIRED: {
+    status: 400,
+    message: 'Review and approve a server selection first.',
+  },
+  STOCK_APPROVAL_EXPIRED_DURING_EXECUTION: {
+    status: 400,
+    message: 'This approval expired before the receipt completed. Reload to check its status.',
+  },
+  ROW_INVALID: {
+    status: 400,
+    message: 'Check the stock review row details before continuing.',
+  },
+  LOCATION_REQUIRED: {
+    status: 400,
+    message: 'Choose a warehouse in your business before continuing.',
+  },
+};
+
+function mapStockReviewRpcError(error: { code?: string; message?: string }): StockReviewApiError {
+  if (error.code === 'PGRST202' || error.code === '42883') {
+    return new StockReviewApiError(
+      503,
+      'STOCK_REVIEW_SETUP_REQUIRED',
+      'The server review update is not available yet. Keep your draft and contact support.',
+    );
+  }
+  if (!error.code || error.code === 'P0001') {
+    const raw = typeof error.message === 'string' ? error.message.trim() : '';
+    const match = /^([A-Z][A-Z0-9_]+)(?::[\s\S]*)?$/.exec(raw);
+    const code = match?.[1];
+    if (code && Object.hasOwn(ALLOWED_REVIEW_RPC_ERRORS, code)) {
+      const mapped = ALLOWED_REVIEW_RPC_ERRORS[code];
+      return new StockReviewApiError(mapped.status, code, mapped.message);
+    }
+  }
+  return new StockReviewApiError(503, 'STOCK_REVIEW_UNAVAILABLE', UNAVAILABLE_MESSAGE);
 }
 
 async function context(request: Request) {
+  if (!sameRequestOrigin(request)) {
+    throw new StockReviewApiError(403, 'FORBIDDEN', 'Open the review from this application before applying stock.');
+  }
   const ctx = await apiContext(['business_owner']);
   assertExpectedAccount(request, ctx.profile);
   const rpc = async <Name extends ReviewFunction>(name: Name, args: Database['public']['Functions'][Name]['Args']) => {
     const { data, error } = await ctx.db.rpc(name, args);
-    if (error) {
-      if (error.code === 'PGRST202' || error.code === '42883')
-        throw new Error('STOCK_REVIEW_SETUP_REQUIRED: The server review update is not available yet. Keep your draft and contact support.');
-      throw new Error(error.message);
-    }
+    if (error) throw mapStockReviewRpcError(error);
     return data;
   };
   return { ...ctx, rpc };
@@ -44,7 +173,9 @@ export async function GET(request: Request) {
   try {
     const { rpc } = await context(request);
     const job = new URL(request.url).searchParams.get('job');
-    if (job !== null && !stockReviewIdSchema.safeParse(job).success) throw new Error('INVALID_JOB: Choose a valid stock review.');
+    if (job !== null && !stockReviewIdSchema.safeParse(job).success) {
+      throw new StockReviewApiError(400, 'INVALID_JOB', 'Choose a valid stock review.');
+    }
     const data = await rpc('get_ai_stock_review', { p_job_id: job });
     return Response.json(data === null ? null : reviewSnapshotSchema.parse(data));
   } catch (cause) { return failure(cause); }
@@ -52,7 +183,6 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    if (!sameRequestOrigin(request)) throw new Error('FORBIDDEN: Open the review from this application before applying stock.');
     const { rpc } = await context(request);
     const body = reviewActionSchema.parse(await request.json());
     switch (body.action) {
@@ -81,14 +211,30 @@ export async function POST(request: Request) {
 }
 
 function failure(cause: unknown) {
-  if (cause instanceof z.ZodError) return Response.json({
-    code: 'INVALID_REVIEW_REQUEST', error: 'The stock review could not be validated. Reload it before continuing.',
-  }, { status: 400 });
-  const message = cause instanceof Error ? cause.message : 'Stock review was not confirmed. Keep the original review and check its status.';
-  const prefix = /^([A-Z][A-Z_]+):\s*/.exec(message);
-  const code = prefix?.[1] || (message === 'Sign in required' ? 'UNAUTHENTICATED' : message === 'Permission denied' ? 'FORBIDDEN' : 'REVIEW_NOT_CONFIRMED');
-  const status = code === 'UNAUTHENTICATED' ? 401 : ['FORBIDDEN', 'STOCK_REVIEW_FORBIDDEN'].includes(code) ? 403
-    : ['REVISION_CONFLICT', 'STOCK_REVIEW_CONFLICT', 'ACCOUNT_CHANGED', 'DELIVERY_ALREADY_RECEIVED', 'DELIVERY_REFERENCE_REQUIRED',
-      'DELIVERY_REFERENCE_CHANGED'].includes(code) ? 409 : code === 'STOCK_REVIEW_SETUP_REQUIRED' ? 503 : 400;
-  return Response.json({ code, error: prefix ? message.slice(prefix[0].length) : message }, { status });
+  if (cause instanceof StockReviewApiError) {
+    return Response.json({ code: cause.code, error: cause.message }, { status: cause.status });
+  }
+  if (cause instanceof SyntaxError) {
+    return Response.json({ code: 'INVALID_REVIEW_REQUEST', error: 'Invalid request body.' }, { status: 400 });
+  }
+  if (cause instanceof z.ZodError) {
+    return Response.json({
+      code: 'INVALID_REVIEW_REQUEST',
+      error: 'The stock review could not be validated. Reload it before continuing.',
+    }, { status: 400 });
+  }
+  const message = cause instanceof Error ? cause.message : '';
+  if (message === 'Sign in required') {
+    return Response.json({ code: 'UNAUTHENTICATED', error: 'Sign in required.' }, { status: 401 });
+  }
+  if (message === 'Permission denied') {
+    return Response.json({ code: 'FORBIDDEN', error: 'Only an active business owner can review stock receipts.' }, { status: 403 });
+  }
+  if (message.startsWith('ACCOUNT_CHANGED:')) {
+    return Response.json({
+      code: 'ACCOUNT_CHANGED',
+      error: 'Your account changed. Reopen this task in its original account.',
+    }, { status: 409 });
+  }
+  return Response.json({ code: 'STOCK_REVIEW_UNAVAILABLE', error: UNAVAILABLE_MESSAGE }, { status: 503 });
 }

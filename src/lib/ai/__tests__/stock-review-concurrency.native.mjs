@@ -114,7 +114,7 @@ async function prepare(label) {
     INSERT INTO public.inventory(organization_id,product_id,warehouse_id,quantity) VALUES('${org}','${product}','${main}',10);
     INSERT INTO public.ai_jobs(id,organization_id,user_id,kind,result) VALUES('${job}','${org}','${owner}','inventory','{"rows":[{"name":"Synthetic delivery"}]}');
     SET LOCAL ROLE authenticated;
-    SELECT public.attach_ai_stock_source('${job}','text','Synthetic delivery: two at 150','{"purpose":"stock_intake"}');
+    SELECT public.attach_ai_stock_source('${job}','text','Synthetic delivery ${job}: two at 150','{"purpose":"stock_intake"}');
     SELECT public.finish_ai_job('${job}','{"rows":[{"name":"Synthetic delivery"}]}',false);
     SELECT public.save_ai_stock_review('${job}',NULL,jsonb_build_array(jsonb_build_object('row_index',0,'mode','existing',
       'product_id','${product}','warehouse_id','${main}','quantity','2','unit_cost','150.00','zero_confirmed',false,
@@ -218,7 +218,13 @@ try {
   const files = ['src/lib/ai/__tests__/fixtures/stock-review-bootstrap.sql',
     'supabase/migrations/20261108090000_purchase_cost_history.sql', 'supabase/migrations/20261108160000_ai_owner_access.sql',
     'supabase/migrations/20261115120000_ai_stock_intake_receipts.sql', 'supabase/migrations/20261115130000_ai_new_product_intake.sql',
-    'supabase/migrations/20261116080912_ai_stock_review_approvals.sql'];
+    'supabase/migrations/20261116080912_ai_stock_review_approvals.sql',
+    'supabase/migrations/20261124120001_default_ai_stock_review_expiry.sql',
+    'supabase/migrations/20261127122000_ai_stock_delivery_identity.sql',
+    'supabase/migrations/20261127173658_canonical_ai_stock_movements.sql',
+    'supabase/migrations/20261129120000_ai_stock_review_duplicate_resolution.sql',
+    'supabase/migrations/20261130094129_ai_stock_review_deferred_duplicate.sql',
+    'supabase/migrations/20261130180000_ai_config_rls_and_source_purge.sql'];
   await exec(psql, [...args(database), ...files.flatMap(file => ['-f', resolve(repository, file)])],
     { env: environment, timeout: 60000, maxBuffer: 1024 * 1024, windowsHide: true });
   await manualBeforeAi(false); await manualBeforeAi(true); await absentLocation(); await simultaneousRetries(); await deadlockRollback();

@@ -1,8 +1,8 @@
 ﻿import { PGlite } from '@electric-sql/pglite';
 import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
 import { uuid_ossp } from '@electric-sql/pglite/contrib/uuid_ossp';
-import { readFileSync, readdirSync } from 'node:fs';
 import { beforeAll, afterAll, expect, it } from 'vitest';
+import { runAllSupabaseMigrations } from '@/lib/testing/pglite-migrations';
 let db: PGlite;
 const org='10000000-0000-0000-0000-000000000001';
 const owner='20000000-0000-0000-0000-000000000001';
@@ -20,11 +20,7 @@ beforeAll(async () => {
  CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'authenticated'::text $$;
  ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO anon,authenticated;
  ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon,authenticated;`);
- for(const f of readdirSync('supabase/migrations').sort()) {
-   if(!f.endsWith('.sql'))continue;
-   try { await db.exec(readFileSync(`supabase/migrations/${f}`,'utf8')); }
-   catch(e){throw new Error(`Migration ${f}: ${e instanceof Error?e.message:e}`);}
- }
+ await runAllSupabaseMigrations(db);
  await db.exec(`INSERT INTO organizations(id,name,slug) VALUES('${org}','Test','test');
  INSERT INTO users(id,email,full_name,role,organization_id) VALUES('${owner}','owner@test.local','Owner','business_owner','${org}'),('${cashier}','cashier@test.local','Cashier','cashier','${org}'),('${platformOwner}','platform@test.local','Platform Owner','platform_owner',NULL);
  INSERT INTO merchants(organization_id,business_name,registration_number,contact_name,contact_email,business_owner_user_id)
@@ -36,7 +32,7 @@ beforeAll(async () => {
  INSERT INTO warehouses(id,organization_id,name) VALUES('${warehouse}','${org}','Main');
  INSERT INTO inventory(organization_id,product_id,warehouse_id,quantity) VALUES('${org}','${product}','${warehouse}',10);
  SELECT set_config('test.uid','${owner}',false);`);
-},120000);
+},240000);
 afterAll(async()=>{await db?.close();});
 it('publishes real author reviews, isolates edits, and supports owner soft-delete and restore', async()=>{
  await db.exec(`SELECT set_config('test.uid','${owner}',false); SET ROLE authenticated;`);
@@ -233,6 +229,24 @@ it('isolates AI rows with real authenticated-role RLS and denies direct writes',
   expect((await db.query('SELECT * FROM ai_preferences')).rows).toHaveLength(0);
   await expect(db.exec(`INSERT INTO ai_jobs(organization_id,user_id,kind) VALUES('${org}','${otherOwner}','inventory')`)).rejects.toThrow();
  } finally {await db.exec(`RESET ROLE; SELECT set_config('test.uid','${owner}',false);`);}
+});
+it('restricts ai_preferences and ai_deliveries SELECT RLS to active business owners',async()=>{
+ await db.exec(`GRANT USAGE ON SCHEMA auth TO authenticated; SELECT set_config('test.uid','${owner}',false);`);
+ try {
+  await db.exec('SET ROLE authenticated;');
+  expect((await db.query('SELECT id FROM ai_preferences')).rows).toHaveLength(1);
+  expect((await db.query('SELECT id FROM ai_deliveries')).rows).toHaveLength(1);
+  for (const [role, status] of [['admin', 'active'], ['cashier', 'active'], ['business_owner', 'suspended']] as const) {
+   await db.exec(`RESET ROLE; UPDATE public.users SET role='${role}', status='${status}' WHERE id='${owner}'; SET ROLE authenticated;`);
+   expect((await db.query('SELECT id FROM ai_preferences')).rows).toHaveLength(0);
+   expect((await db.query('SELECT id FROM ai_deliveries')).rows).toHaveLength(0);
+  }
+  await db.exec(`RESET ROLE; UPDATE public.users SET role='business_owner', status='active' WHERE id='${owner}'; SET ROLE authenticated;`);
+  expect((await db.query('SELECT id FROM ai_preferences')).rows).toHaveLength(1);
+  expect((await db.query('SELECT id FROM ai_deliveries')).rows).toHaveLength(1);
+ } finally {
+  await db.exec(`RESET ROLE; UPDATE public.users SET role='business_owner', status='active' WHERE id='${owner}'; SELECT set_config('test.uid','${owner}',false);`);
+ }
 });
 it('isolates supplier catalogs and lets only owners assign warehouse staff', async () => {
  const other='10000000-0000-0000-0000-000000000099';

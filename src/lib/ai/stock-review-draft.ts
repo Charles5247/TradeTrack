@@ -6,6 +6,7 @@ import { withTimeout } from '@/lib/utils/timeout';
 import type { ImportRow } from '@/lib/imports/preview';
 import type { StockReceipt } from '@/lib/inventory/receive-stock';
 import { STOCK_UNITS } from '@/lib/industries';
+import { clearOfflineVoiceDrafts, hasPendingOfflineVoiceDrafts } from '@/lib/ai/audio-capture';
 import { approvalSchema, executionSchema, reviewActionSchema, reviewSnapshotSchema, reviewedOperationSchema,
   selectionSchema, serverReviewSchema, sourceSchema, reviewRowSchema, stockReviewIdSchema, StockReviewRequestError, duplicateResolutionSchema,
   type ReviewRowInput, type StockApproval, type StockSelection, type StockReviewSnapshot, type StockSource,
@@ -142,6 +143,58 @@ function scopedSession(scope: StockReviewScope) {
 
 function key(scope: StockReviewScope) {
   return `ai-stock-review:${encodeURIComponent(scope.organizationId)}:${encodeURIComponent(scope.ownerId)}`;
+}
+
+/**
+ * Offline-safe local IndexedDB check for unsynced or unconfirmed stock review
+ * work on this device (zero network calls). Used before explicit sign-out.
+ */
+export async function hasUnsyncedStockReviewDraft(scopeInput: StockReviewScope): Promise<boolean> {
+  if (!identifier.safeParse(scopeInput.ownerId).success || !identifier.safeParse(scopeInput.organizationId).success) {
+    return false;
+  }
+  const scope: StockReviewScope = { ownerId: scopeInput.ownerId, organizationId: scopeInput.organizationId };
+  if (await hasPendingOfflineVoiceDrafts(scope)) return true;
+  const db = await getDB();
+  const raw: unknown = await db.get('app_meta', key(scope));
+  if (raw === undefined) return false;
+  const record = storedSchema.safeParse(raw);
+  if (!record.success || record.data.id !== key(scope)) return true;
+  try {
+    const draft = validateDraft(record.data.draft, scope);
+    return Boolean(
+      draft.dirty
+      || draft.conflict
+      || draft.firstLocation
+      || draft.pendingApproval
+      || draft.rows?.some(row => row.state === 'confirmation_pending' || row.state === 'queued'),
+    );
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Clear browser-wide AI job and price-operation pointers on explicit sign-out.
+ * Must NOT be invoked on offline auth refresh false alarms.
+ */
+export function clearAiLocalStoragePointers(): void {
+  if (typeof window === 'undefined') return;
+  void clearOfflineVoiceDrafts().catch(() => {});
+  try {
+    const keysToRemove = ['trackasuwa.ai.stockJob'];
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const storageKey = window.localStorage.key(index);
+      if (storageKey?.startsWith('trackasuwa.ai.price-operation:')) {
+        keysToRemove.push(storageKey);
+      }
+    }
+    for (const storageKey of keysToRemove) {
+      window.localStorage.removeItem(storageKey);
+    }
+  } catch {
+    /* Ignore storage access errors during sign-out cleanup. */
+  }
 }
 
 function equal(left: unknown, right: unknown): boolean {

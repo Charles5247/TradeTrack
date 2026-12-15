@@ -1,5 +1,14 @@
 import type { BusinessAggregate } from './types';
 
+export {
+  computeBusinessAnalytics,
+  getBusinessAnalytics,
+  resolveAnalyticsPeriod,
+  type AnalyticsDataset,
+  type BusinessAnalyticsResponse,
+  type ResolvedAnalyticsPeriod,
+} from './analytics-engine';
+
 /** Fixed, disjoint 30-day windows. Figures are computed from merchant records, never by the model. */
 export function periodComparison(products: Array<{ id: string; name: string }>, sales: Array<{
   created_at: string; total: number; sale_items?: Array<{ product_id: string; quantity: number; unit_price?: number }>;
@@ -31,7 +40,17 @@ export function periodComparison(products: Array<{ id: string; name: string }>, 
 }
 
 /** Deterministic numbers; the model explains these rather than inventing metrics. */
-export function recentAnalysis(products: any[], inventory: any[], sales: any[], now = Date.now()): BusinessAggregate['analysis'] {
+export function recentAnalysis(
+  products: Array<{ id: string; name: string }>,
+  inventory: Array<{ product_id: string; quantity: number }>,
+  sales: Array<{
+    cashier_id?: string | null;
+    created_at: string;
+    total: number;
+    sale_items?: Array<{ product_id: string; quantity: number }>;
+  }>,
+  now = Date.now(),
+): BusinessAggregate['analysis'] {
   const day = 86400000;
   const recent = sales.filter(s => Date.parse(s.created_at) >= now - 30 * day && Date.parse(s.created_at) <= now);
   const observedDays = recent.length ? Math.min(30, Math.max(1, Math.ceil((now - Math.min(...recent.map(s => Date.parse(s.created_at)))) / day))) : 0;
@@ -39,9 +58,10 @@ export function recentAnalysis(products: any[], inventory: any[], sales: any[], 
   const staff = new Map<string, { label: string; salesTotal: number; transactions: number; averageSale: number }>();
   for (const sale of recent) {
     for (const item of sale.sale_items || []) units.set(item.product_id, (units.get(item.product_id) || 0) + Number(item.quantity));
-    const entry = staff.get(sale.cashier_id) || { label: `Cashier ${staff.size + 1}`, salesTotal: 0, transactions: 0, averageSale: 0 };
+    const cashierKey = sale.cashier_id || 'unknown';
+    const entry = staff.get(cashierKey) || { label: `Cashier ${staff.size + 1}`, salesTotal: 0, transactions: 0, averageSale: 0 };
     entry.salesTotal += Number(sale.total); entry.transactions++; entry.averageSale = entry.salesTotal / entry.transactions;
-    staff.set(sale.cashier_id, entry);
+    staff.set(cashierKey, entry);
   }
   return {
     windowDays: 30, observedDays, salesTotal: recent.reduce((sum, s) => sum + Number(s.total), 0), saleCount: recent.length,

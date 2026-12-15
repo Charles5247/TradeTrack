@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { ArrowRight, Check, Clock3, FileText, Receipt, TriangleAlert, WifiOff, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, Clock3, FileText, Receipt, TriangleAlert, WifiOff } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { getDB } from '@/lib/offline/db';
 import { loadStockReview, saveStockReview, initializeStockReviewRows, saveServerStockReview,
@@ -23,10 +23,23 @@ import { saveWarehouse, WarehouseCreateRejected } from '@/lib/warehouses/save-wa
 import styles from './stock-receiving-review.module.css';
 import { LocalPriceCheck } from './local-price-check';
 import { StockReviewRequestError, type DuplicateResolution } from '@/lib/ai/stock-review-contract';
+import { applyDraftPatchBundle, restoreDraftPatchUndo, type DraftPatchUndoSnapshot } from '@/lib/ai/harness/draft-patcher';
+import type { PendingDraftPatchBundle } from '@/lib/ai/harness/types';
 
 type Product = { id: string; name: string; sku: string; barcode: string | null; stock_unit: string; cost_price: number; organization_id: string; status?: string | null; medical_stock_managed?: boolean | null };
 type Warehouse = { id: string; name: string; is_main: boolean; organization_id: string; description?: string | null; address?: string | null };
-type ReviewProps = { job: string; rows: ImportRow[]; onBusyChange?: (busy: boolean) => void; onBackToOverview?: () => void; visible?: boolean; localPrices?: boolean; priceWrites?: boolean };
+type ReviewProps = {
+  job: string;
+  rows: ImportRow[];
+  onBusyChange?: (busy: boolean) => void;
+  onBackToOverview?: () => void;
+  visible?: boolean;
+  localPrices?: boolean;
+  priceWrites?: boolean;
+  pendingPatchBundle?: PendingDraftPatchBundle | null;
+  onPatchApplied?: (patchId: string) => void;
+  onDraftRowsChange?: (rows: StockReviewRow[]) => void;
+};
 type RowCorrections = Partial<Pick<StockReviewRow, 'productId' | 'warehouseId' | 'quantity' | 'unitCost' | 'zeroConfirmed' | 'mode' | 'newName' | 'newSku' | 'stockUnit' | 'sellingPrice' | 'resolution'>>;
 const pageSize = 20;
 const emptyRows: StockReviewRow[] = [];
@@ -217,15 +230,36 @@ function SourceEvidence({ draft, rowIndex }: { draft: StockReviewDraft; rowIndex
 
 function display(value: unknown) { return typeof value === 'string' ? value : JSON.stringify(value) ?? '—'; }
 
-export function StockReceivingReview({ job, onBusyChange, onBackToOverview, visible = true, localPrices, priceWrites }: ReviewProps) {
+export function StockReceivingReview({
+  job,
+  onBusyChange,
+  onBackToOverview,
+  visible = true,
+  localPrices,
+  priceWrites,
+  pendingPatchBundle,
+  onPatchApplied,
+  onDraftRowsChange,
+}: ReviewProps) {
   const user = useAuthStore(state => state.user), copy = useCopy();
   if (!user?.organization_id || user.role !== 'business_owner' || user.status !== 'active')
     return <p role="alert">{copy('An active business owner must sign in to review these receipts.')}</p>;
   return <StockReceivingReviewForAccount key={`${user.organization_id}:${user.id}:${job}`}
-    scope={{ ownerId: user.id, organizationId: user.organization_id }} job={job} visible={visible} localPrices={localPrices} priceWrites={priceWrites} onBusyChange={onBusyChange} onBackToOverview={onBackToOverview} />;
+    scope={{ ownerId: user.id, organizationId: user.organization_id }} job={job} visible={visible} localPrices={localPrices} priceWrites={priceWrites} onBusyChange={onBusyChange} onBackToOverview={onBackToOverview} pendingPatchBundle={pendingPatchBundle} onPatchApplied={onPatchApplied} onDraftRowsChange={onDraftRowsChange} />;
 }
 
-function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOverview, visible, localPrices, priceWrites }: Omit<ReviewProps, 'rows'> & { scope: StockReviewScope }) {
+function StockReceivingReviewForAccount({
+  scope,
+  job,
+  onBusyChange,
+  onBackToOverview,
+  visible,
+  localPrices,
+  priceWrites,
+  pendingPatchBundle,
+  onPatchApplied,
+  onDraftRowsChange,
+}: Omit<ReviewProps, 'rows'> & { scope: StockReviewScope }) {
   const copy = useCopy();
   const isOnline = useOnlineStatus();
   const [products, setProducts] = useState<Product[]>([]), [warehouses, setWarehouses] = useState<Warehouse[]>([]);
@@ -255,6 +289,13 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
   const [resultPage, setResultPage] = useState(0);
   const [resultRequested, setResultRequested] = useState(false);
   const [editingRemaining, setEditingRemaining] = useState(false);
+  const [chatUndoState, setChatUndoState] = useState<{
+    patchId: string;
+    labels: string[];
+    snapshot: DraftPatchUndoSnapshot;
+    highlightedIndices: number[];
+  } | null>(null);
+  const appliedPatchIds = useRef<Set<string>>(new Set());
   const previouslyOnline = useRef(isOnline);
   const heading = useRef<HTMLHeadingElement>(null);
   const { ownerId, organizationId } = scope;
@@ -414,6 +455,102 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
   };
   const edit = (receiptId: string, changes: RowCorrections, discrete = false) => editRows(new Map([[receiptId, changes]]), discrete);
   const rows = draft?.rows || emptyRows;
+  useEffect(() => {
+    if (draft?.rows) onDraftRowsChange?.(draft.rows);
+  }, [draft?.rows, onDraftRowsChange]);
+
+  useEffect(() => {
+    if (
+      !pendingPatchBundle ||
+      pendingPatchBundle.jobId !== job ||
+      appliedPatchIds.current.has(pendingPatchBundle.patchId) ||
+      loading ||
+      busy ||
+      saving.current ||
+      working.current ||
+      !current.current?.rows ||
+      current.current.pendingApproval ||
+      current.current.conflict
+    ) {
+      return;
+    }
+    const active = current.current;
+    const currentRows = active.rows!;
+    const selectedSet = new Set(selectedIds);
+    const selectedIndices = currentRows
+      .map((item, idx) => (selectedSet.has(item.receiptId) ? idx : -1))
+      .filter(idx => idx >= 0);
+
+    const patched = applyDraftPatchBundle(
+      { job: active.job, rows: currentRows },
+      selectedIndices,
+      pendingPatchBundle,
+    );
+    appliedPatchIds.current.add(pendingPatchBundle.patchId);
+
+    const highlightedIndices = patched.nextRows
+      .map((nextRow, idx) => {
+        const prevRow = currentRows[idx];
+        const prevSelected = selectedSet.has(prevRow.receiptId);
+        const nextSelected = patched.nextSelectedIndices.includes(idx);
+        const changed =
+          prevSelected !== nextSelected ||
+          JSON.stringify(toServerRow(prevRow, idx)) !== JSON.stringify(toServerRow(nextRow, idx));
+        return changed ? idx : -1;
+      })
+      .filter(idx => idx >= 0);
+
+    void (async () => {
+      try {
+        const saved = await saveStockReview(scope, active, patched.nextRows);
+        if (!sameAccount()) return;
+        accept(saved);
+        setSelectedIds(
+          patched.nextSelectedIndices
+            .map(idx => patched.nextRows[idx]?.receiptId)
+            .filter((id): id is string => Boolean(id)),
+        );
+        setReviewing(false);
+        setPhysicalReceived(false);
+        setChatUndoState({
+          patchId: pendingPatchBundle.patchId,
+          labels: patched.appliedLabels.length ? patched.appliedLabels : pendingPatchBundle.summary,
+          snapshot: patched.undoSnapshot,
+          highlightedIndices,
+        });
+        onPatchApplied?.(pendingPatchBundle.patchId);
+      } catch (cause) {
+        if (sameAccount()) {
+          setError(cause instanceof Error ? cause.message : 'Could not apply chat edits to draft.');
+        }
+      }
+    })();
+  }, [accept, busy, job, loading, onPatchApplied, pendingPatchBundle, sameAccount, scope, selectedIds]);
+
+  const undoChatPatch = async () => {
+    if (!chatUndoState || working.current || saving.current || !sameAccount()) return;
+    const active = current.current;
+    if (!active?.rows || active.pendingApproval || active.conflict) return;
+    const restored = restoreDraftPatchUndo(chatUndoState.snapshot);
+    try {
+      const saved = await saveStockReview(scope, active, restored.rows);
+      if (!sameAccount()) return;
+      accept(saved);
+      setSelectedIds(
+        restored.selectedIndices
+          .map(idx => restored.rows[idx]?.receiptId)
+          .filter((id): id is string => Boolean(id)),
+      );
+      setReviewing(false);
+      setPhysicalReceived(false);
+      setChatUndoState(null);
+      setResolutionNotice(copy('Last chat edit undone.'));
+    } catch (cause) {
+      if (sameAccount()) {
+        setError(cause instanceof Error ? cause.message : 'Could not undo chat edit.');
+      }
+    }
+  };
   const bulk = rows.length > pageSize;
   const selectableProducts = useMemo(() => products.filter(availableProduct), [products]);
   const productById = useMemo(() => new Map(selectableProducts.map(product => [product.id, product])), [selectableProducts]);
@@ -728,7 +865,7 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
     <header className={styles.heading}>
       <div><h1 ref={heading} tabIndex={-1}>{copy(title)}</h1><p>{copy(subtitle)}</p></div>
       {onBackToOverview && stage !== 'result' && <Button variant="ghost" className={styles.back} disabled={navigationLocked} onClick={navigateBack}>
-        <X aria-hidden="true" /><span>{copy('Back to overview')}</span></Button>}
+        <ArrowLeft aria-hidden="true" /><span>{copy('Back to overview')}</span></Button>}
     </header>
     {!isOnline && <div role="status" className={styles.notice} data-tone="warning">
       <WifiOff aria-hidden="true" />
@@ -828,6 +965,26 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
                 <Input type="search" value={query} onChange={event => { setQuery(event.target.value); setPage(0); setEditor(null); }} />
               </label>}
               {bulk && reviewActions}
+              {chatUndoState && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--c-primary)] bg-[color-mix(in_oklch,var(--c-primary)_8%,var(--c-surface))] px-3.5 py-2.5 text-sm"
+                >
+                  <div className="min-w-0">
+                    <strong>{copy('Updated from chat')}</strong>
+                    <p className="text-xs text-muted-foreground">{chatUndoState.labels.join(' · ')}</p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={actionsLocked}
+                    onClick={() => void undoChatPatch()}
+                    className="min-h-11"
+                  >
+                    {copy('Undo last edit')}
+                  </Button>
+                </div>
+              )}
               {resolutionNotice && <p role="status" className={styles.notice}>{resolutionNotice}</p>}
               {needsAttention.length > 0 && <p className={styles.attentionHint}><TriangleAlert aria-hidden="true" />
                 {needsAttention.length} {copy(needsAttention.length === 1 ? 'item needs a check.' : 'items need a check.')} {copy('You can receive other ready items first.')}
@@ -863,7 +1020,11 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
                   const label = row.resolution ? resolutionLabels[row.resolution.kind]
                     : row.state === 'saved' ? 'Stock saved' : row.state !== 'draft' ? 'Receipt confirmation pending'
                     : !eligible(row) || row.error ? (matchNeeded ? 'Check product' : 'Check values') : 'Ready to review';
-                  return <article key={row.receiptId} className={styles.item} data-attention={attention}
+                  const isChatHighlighted = chatUndoState?.highlightedIndices.includes(index) ?? false;
+                  return <article key={row.receiptId}
+                    className={`${styles.item}${isChatHighlighted ? ' ring-2 ring-[var(--c-primary)] bg-[color-mix(in_oklch,var(--c-primary)_5%,var(--c-surface))]' : ''}`}
+                    data-attention={attention}
+                    data-chat-highlighted={isChatHighlighted ? 'true' : undefined}
                     onFocus={() => setFocusedRow(row.receiptId)} onBlur={event => {
                       if (!event.currentTarget.contains(event.relatedTarget)) setFocusedRow(null);
                     }}>
@@ -881,6 +1042,7 @@ function StockReceivingReviewForAccount({ scope, job, onBusyChange, onBackToOver
                       </label> : <span className={styles.itemSymbol}>{row.state === 'saved' ? <Check aria-hidden="true" /> : <Clock3 aria-hidden="true" />}</span>}
                       <div className={styles.itemName}><h2>{name}</h2><p>{row.state === 'draft' && row.mode === 'new'
                         ? copy('New product') : sku || copy('Product match needed')}</p></div>
+                      {isChatHighlighted && <span className={styles.pill}>{copy('Edited in chat')}</span>}
                       <span className={styles.pill} data-tone={row.state === 'saved' ? 'success' : attention || row.state !== 'draft' ? 'warning' : undefined}>{copy(label)}</span>
                     </div>
 

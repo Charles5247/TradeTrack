@@ -238,6 +238,10 @@ interface UIState {
    * global ⌘K keyboard shortcut listener in CommandPalette can open it. */
   commandPaletteOpen: boolean;
   setCommandPaletteOpen: (open: boolean) => void;
+  /** Assistant quick-launcher panel open state (UX-1) — transient, never persisted. */
+  assistantPanelOpen: boolean;
+  setAssistantPanelOpen: (open: boolean) => void;
+  toggleAssistantPanel: () => void;
 }
 
 export const useUIStore = create<UIState>()(
@@ -259,6 +263,11 @@ export const useUIStore = create<UIState>()(
       commandPaletteOpen: false,
       setCommandPaletteOpen: (commandPaletteOpen) =>
         set({ commandPaletteOpen }),
+      assistantPanelOpen: false,
+      setAssistantPanelOpen: (assistantPanelOpen) =>
+        set({ assistantPanelOpen }),
+      toggleAssistantPanel: () =>
+        set({ assistantPanelOpen: !get().assistantPanelOpen }),
     }),
     {
       name: "TracKasuwa-ui",

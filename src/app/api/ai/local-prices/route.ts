@@ -8,6 +8,7 @@ import {
 } from '@/lib/ai/local-price';
 import { apiContext } from '@/lib/auth/api-context';
 import { assertExpectedAccount } from '@/lib/auth/expected-account';
+import { sameRequestOrigin } from '@/lib/auth/same-origin';
 
 const noStore = { 'Cache-Control': 'private, no-store' };
 const idSchema = z.uuid();
@@ -16,25 +17,6 @@ const MAX_REQUEST_BYTES = 1024;
 class LocalPriceRequestError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
-  }
-}
-
-function sameRequestOrigin(request: Request) {
-  const site = request.headers.get('sec-fetch-site');
-  if (site && site !== 'same-origin' && site !== 'none') return false;
-  const origin = request.headers.get('origin');
-  if (!origin) return true;
-  try {
-    const internal = new URL(request.url);
-    // Next can normalize the internal URL. Use Host as the browser-facing
-    // authority and ignore caller-provided forwarded host overrides.
-    const external = new URL(internal.protocol + '//' + (request.headers.get('host') || internal.host));
-    const supplied = new URL(origin);
-    return !external.username && !external.password && external.pathname === '/' && !external.search && !external.hash
-      && !supplied.username && !supplied.password && supplied.pathname === '/' && !supplied.search && !supplied.hash
-      && external.origin === supplied.origin;
-  } catch {
-    return false;
   }
 }
 

@@ -3,6 +3,13 @@ import { stockSpreadsheetColumnLimit, stockSpreadsheetRowLimit } from '@/lib/imp
 import { stockColumn, stockColumns, type StockColumn } from '@/lib/imports/stock-intake-columns';
 import type { ImportRow } from '@/lib/imports/preview';
 
+export class StockSpreadsheetError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StockSpreadsheetError';
+  }
+}
+
 const fallbackRowLimit = 40;
 const unitAliases = new Map<string, string>(STOCK_UNITS.flatMap(unit => {
   const code = unit.toLowerCase();
@@ -31,7 +38,7 @@ function parseTable(text: string, delimiter: string, kind: 'csv' | 'xlsx'): Tabl
   let quoteClosed = false;
   const appendCell = () => {
     cells.push(value);
-    if (cells.length > stockSpreadsheetColumnLimit) throw new Error('Use up to 64 columns in one stock spreadsheet.');
+    if (cells.length > stockSpreadsheetColumnLimit) throw new StockSpreadsheetError('Use up to 64 columns in one stock spreadsheet.');
     value = '';
     quoteClosed = false;
   };
@@ -39,7 +46,7 @@ function parseTable(text: string, delimiter: string, kind: 'csv' | 'xlsx'): Tabl
     appendCell();
     if (cells.some(cell => cell.trim())) {
       rows.push({ line: startLine, cells });
-      if (rows.length > stockSpreadsheetRowLimit + 1) throw new Error('Use up to 1,000 stock rows below the header.');
+      if (rows.length > stockSpreadsheetRowLimit + 1) throw new StockSpreadsheetError('Use up to 1,000 stock rows below the header.');
     }
     cells = [];
   };
@@ -57,11 +64,11 @@ function parseTable(text: string, delimiter: string, kind: 'csv' | 'xlsx'): Tabl
       else if (char === '"') { quoted = false; quoteClosed = true; }
       else value += char;
     } else if (char === delimiter) appendCell();
-    else if (quoteClosed) throw new Error(`Check the quoted cell beginning on line ${startLine} in the spreadsheet.`);
+    else if (quoteClosed) throw new StockSpreadsheetError(`Check the quoted cell beginning on line ${startLine} in the spreadsheet.`);
     else if (char === '"' && !value) quoted = true;
     else value += char;
   }
-  if (quoted) throw new Error(`Check the quoted cell beginning on line ${startLine} in the spreadsheet.`);
+  if (quoted) throw new StockSpreadsheetError(`Check the quoted cell beginning on line ${startLine} in the spreadsheet.`);
   appendRow();
   return rows;
 }
@@ -102,18 +109,18 @@ export type StockSpreadsheet = { rows: ImportRow[] } | {
 };
 
 export function prepareStockSpreadsheet(kind: 'csv' | 'xlsx', text: string): StockSpreadsheet {
-  if (text.includes('\0')) throw new Error('Save the spreadsheet in UTF-8 without null characters.');
+  if (text.includes('\0')) throw new StockSpreadsheetError('Save the spreadsheet in UTF-8 without null characters.');
   const delimiter = kind === 'csv' ? csvDelimiter(text) : '\t';
   const [header, ...records] = parseTable(text, delimiter, kind);
-  if (!header || records.length === 0) throw new Error('Add at least one stock row below the spreadsheet header.');
+  if (!header || records.length === 0) throw new StockSpreadsheetError('Add at least one stock row below the spreadsheet header.');
   if (records.some(record => record.cells.slice(header.cells.length).some(cell => cell.trim())))
-    throw new Error('Every stock value must have a spreadsheet column header.');
+    throw new StockSpreadsheetError('Every stock value must have a spreadsheet column header.');
 
   const index = new Map<StockColumn, number>();
   for (const [position, label] of header.cells.entries()) {
     const field = stockColumn(label);
     if (!field) continue;
-    if (index.has(field)) throw new Error(`The spreadsheet has more than one column for ${field.replaceAll('_', ' ')}. Keep the column you want the review to use.`);
+    if (index.has(field)) throw new StockSpreadsheetError(`The spreadsheet has more than one column for ${field.replaceAll('_', ' ')}. Keep the column you want the review to use.`);
     index.set(field, position);
   }
   const reference = (row: TableRow) => `${kind === 'csv' ? 'CSV line' : 'Worksheet row'} ${row.line}`;
@@ -128,13 +135,13 @@ export function prepareStockSpreadsheet(kind: 'csv' | 'xlsx', text: string): Sto
     }) };
   }
 
-  if (records.length > fallbackRowLimit) throw new Error('Use Product name and Quantity headers for spreadsheets with more than 40 stock rows.');
+  if (records.length > fallbackRowLimit) throw new StockSpreadsheetError('Use Product name and Quantity headers for spreadsheets with more than 40 stock rows.');
   const providerText = [['Source reference', ...header.cells], ...records.map(record => [reference(record), ...record.cells])]
     .map(cells => cells.map(cell => cell.replace(/[\t\r\n]/g, ' ')).join('\t')).join('\n');
   return { providerText, validateProviderRows: rows => {
     const output = new Map(rows.map(row => [row.source_reference, row]));
     if (output.size !== records.length || rows.length !== records.length || records.some(record => !output.has(reference(record)))) {
-      throw new Error('The assistant could not verify every spreadsheet row. Rename the key columns Product name and Quantity, then retry.');
+      throw new StockSpreadsheetError('The assistant could not verify every spreadsheet row. Rename the key columns Product name and Quantity, then retry.');
     }
     return records.map(record => {
       const extracted = output.get(reference(record));
