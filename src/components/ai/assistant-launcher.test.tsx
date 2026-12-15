@@ -38,6 +38,39 @@ vi.mock('@/store', async () => {
 vi.mock('@/lib/ai/stock-review-draft', () => ({ loadStockReview: state.load, createStockReview: state.create }));
 vi.mock('next/navigation', () => ({ usePathname: () => state.pathname }));
 vi.mock('@/i18n/text', () => ({ useCopy: () => (value: string) => value }));
+vi.mock('@/components/ai/voice-recorder', () => ({
+  VoiceRecorder: ({
+    disabled,
+    isOnline,
+    onTranscriptReady,
+    onQueuedOffline,
+  }: {
+    disabled?: boolean;
+    isOnline: boolean;
+    onTranscriptReady: (r: { transcript: string; detectedLanguage: 'en'; durationMs: number }) => void;
+    onQueuedOffline?: (id: string) => void;
+  }) => (
+    <div data-testid="launcher-voice-recorder">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => {
+          if (!isOnline) {
+            onQueuedOffline?.('offline-voice-1');
+          } else {
+            onTranscriptReady({
+              transcript: 'How much did we sell today?',
+              detectedLanguage: 'en',
+              durationMs: 2200,
+            });
+          }
+        }}
+      >
+        Simulate voice note
+      </button>
+    </div>
+  ),
+}));
 import { AssistantLauncher } from './assistant-launcher';
 
 beforeEach(() => {
@@ -79,6 +112,7 @@ it('opens a contextual floating assistant for the owner only', async () => {
     await act(() => root.render(<AssistantLauncher />));
     await act(() => host.querySelector('button')!.click());
     expect(host.querySelector('[role="dialog"]')?.textContent).toContain('Prepare stock from this area');
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain('Inventory');
     expect(host.querySelector('textarea[aria-label="Paste a stock list"]')).not.toBeNull();
     expect(Array.from(host.querySelectorAll('button')).find(button => button.textContent === 'Prepare and review stock')?.hasAttribute('disabled')).toBe(true);
     expect(host.querySelector('a[href="/assistant#inventory"]')).not.toBeNull();
@@ -165,5 +199,68 @@ it('hides floating launcher on /assistant and coordinates mobile header docking 
     await act(() => root.unmount());
     headerTrigger.remove();
     host.remove();
+  }
+});
+
+it('sends quick question & voice note with pageContext and updates Open in full workspace link', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  state.pathname = '/sales';
+  const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+    Response.json({
+      conversationId: '00000000-0000-4000-8000-000000000123',
+      assistantMessageId: '00000000-0000-4000-8000-000000000124',
+      reply: 'Today sales total ₦45,000 across 6 receipts.',
+      intent: 'analytics',
+      activeCanvas: { type: 'analytics', preset: '7d', warehouseId: 'all' },
+      steps: [],
+      telemetry: {
+        stepCount: 1,
+        toolsCalled: ['get_sales_analytics'],
+        inputTokens: 100,
+        outputTokens: 50,
+        thoughtTokens: 0,
+        estimatedCostUsd: 0.001,
+        latencyMs: 120,
+        outcome: 'completed',
+      },
+    }),
+  );
+  vi.stubGlobal('fetch', fetchMock);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(() => root.render(<AssistantLauncher />));
+    await act(() => host.querySelector('button')!.click());
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain('Sales history');
+    expect(host.querySelector('a[href="/assistant"]')?.textContent).toContain('Open in full workspace');
+
+    const voiceBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Simulate voice note')!;
+    await act(async () => voiceBtn.click());
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/ai/chat',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          'X-Track-Expected-Owner': 'owner',
+          'X-Track-Expected-Organization': 'org',
+        }),
+      }),
+    );
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(body).toMatchObject({
+      message: 'How much did we sell today?',
+      inputMode: 'voice',
+      pageContext: { route: '/sales' },
+    });
+    expect(host.textContent).toContain('Today sales total ₦45,000');
+    expect(
+      host.querySelector('a[href="/assistant?conversationId=00000000-0000-4000-8000-000000000123"]'),
+    ).not.toBeNull();
+  } finally {
+    await act(() => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
   }
 });

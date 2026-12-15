@@ -6,6 +6,7 @@ import { withTimeout } from '@/lib/utils/timeout';
 import type { ImportRow } from '@/lib/imports/preview';
 import type { StockReceipt } from '@/lib/inventory/receive-stock';
 import { STOCK_UNITS } from '@/lib/industries';
+import { clearOfflineVoiceDrafts, hasPendingOfflineVoiceDrafts } from '@/lib/ai/audio-capture';
 import { approvalSchema, executionSchema, reviewActionSchema, reviewSnapshotSchema, reviewedOperationSchema,
   selectionSchema, serverReviewSchema, sourceSchema, reviewRowSchema, stockReviewIdSchema, StockReviewRequestError, duplicateResolutionSchema,
   type ReviewRowInput, type StockApproval, type StockSelection, type StockReviewSnapshot, type StockSource,
@@ -153,6 +154,7 @@ export async function hasUnsyncedStockReviewDraft(scopeInput: StockReviewScope):
     return false;
   }
   const scope: StockReviewScope = { ownerId: scopeInput.ownerId, organizationId: scopeInput.organizationId };
+  if (await hasPendingOfflineVoiceDrafts(scope)) return true;
   const db = await getDB();
   const raw: unknown = await db.get('app_meta', key(scope));
   if (raw === undefined) return false;
@@ -178,6 +180,7 @@ export async function hasUnsyncedStockReviewDraft(scopeInput: StockReviewScope):
  */
 export function clearAiLocalStoragePointers(): void {
   if (typeof window === 'undefined') return;
+  void clearOfflineVoiceDrafts().catch(() => {});
   try {
     const keysToRemove = ['trackasuwa.ai.stockJob'];
     for (let index = 0; index < window.localStorage.length; index += 1) {

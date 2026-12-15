@@ -35,6 +35,145 @@ export type Database = {
         Row: { id: string; organization_id: string; user_id: string; kind: 'inventory' | 'insights'; result: unknown; status: 'pending' | 'ready' | 'failed'; approved_at: string | null; import_batch_id: string | null; created_at: string };
         Insert: Record<string, never>; Update: Record<string, never>; Relationships: [];
       };
+      ai_conversations: {
+        Row: {
+          id: string;
+          organization_id: string;
+          user_id: string;
+          title: string;
+          active_canvas: Record<string, unknown>;
+          summary: string | null;
+          archived_at: string | null;
+          last_message_at: string;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          organization_id: string;
+          user_id: string;
+          title?: string;
+          active_canvas?: Record<string, unknown>;
+          summary?: string | null;
+          archived_at?: string | null;
+          last_message_at?: string;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: {
+          title?: string;
+          active_canvas?: Record<string, unknown>;
+          summary?: string | null;
+          archived_at?: string | null;
+          last_message_at?: string;
+          updated_at?: string;
+        };
+        Relationships: [];
+      };
+      ai_messages: {
+        Row: {
+          id: string;
+          conversation_id: string;
+          organization_id: string;
+          user_id: string;
+          role: 'user' | 'assistant' | 'system';
+          input_mode: 'text' | 'voice' | 'file';
+          content: string;
+          structured_payload: Record<string, unknown>;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          conversation_id: string;
+          organization_id: string;
+          user_id: string;
+          role: 'user' | 'assistant' | 'system';
+          input_mode?: 'text' | 'voice' | 'file';
+          content: string;
+          structured_payload?: Record<string, unknown>;
+          created_at?: string;
+        };
+        Update: Record<string, never>;
+        Relationships: [];
+      };
+      ai_merchant_memory: {
+        Row: {
+          id: string;
+          organization_id: string;
+          user_id: string;
+          category: 'warehouse_default' | 'product_alias' | 'language_pref' | 'analytics_pref' | 'workflow_note';
+          memory_key: string;
+          memory_value: string;
+          metadata: Record<string, unknown>;
+          source: 'user_explicit' | 'agent_confirmed';
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          organization_id: string;
+          user_id: string;
+          category: 'warehouse_default' | 'product_alias' | 'language_pref' | 'analytics_pref' | 'workflow_note';
+          memory_key: string;
+          memory_value: string;
+          metadata?: Record<string, unknown>;
+          source?: 'user_explicit' | 'agent_confirmed';
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: {
+          memory_value?: string;
+          metadata?: Record<string, unknown>;
+          source?: 'user_explicit' | 'agent_confirmed';
+          updated_at?: string;
+        };
+        Relationships: [];
+      };
+      ai_agent_runs: {
+        Row: {
+          id: string;
+          organization_id: string;
+          user_id: string;
+          conversation_id: string | null;
+          provider: 'gemini' | 'mock';
+          model: string;
+          intent: string;
+          step_count: number;
+          tools_called: string[];
+          input_tokens: number;
+          output_tokens: number;
+          thought_tokens: number;
+          estimated_cost_usd: number;
+          latency_ms: number;
+          outcome: 'completed' | 'clarify' | 'rate_limited' | 'timeout' | 'failed' | 'aborted';
+          error_code: string | null;
+          created_at: string;
+        };
+        Insert: Record<string, never>;
+        Update: Record<string, never>;
+        Relationships: [];
+      };
+      ai_inventory_operations: {
+        Row: {
+          id: string;
+          organization_id: string;
+          owner_id: string;
+          conversation_id: string | null;
+          payload_hash: string;
+          requested_items: unknown[];
+          preview_items: unknown[];
+          review_digest: string;
+          status: 'previewed' | 'approved' | 'executed' | 'conflict' | 'expired';
+          result: Record<string, unknown> | null;
+          expires_at: string;
+          approved_at: string | null;
+          executed_at: string | null;
+          created_at: string;
+        };
+        Insert: Record<string, never>;
+        Update: Record<string, never>;
+        Relationships: [];
+      };
       ai_preferences: {
         Row: { id: string; organization_id: string; user_id: string; in_app: boolean; email: boolean; sms: boolean; created_at: string };
         Insert: Record<string, never>; Update: Record<string, never>; Relationships: [];
@@ -1184,6 +1323,29 @@ export type Database = {
       };
       close_ai_stock_review: { Args: { p_job_id: string; p_expected_revision: number | null }; Returns: unknown };
       purge_closed_ai_stock_sources: { Args: { p_retention_days?: number }; Returns: number };
+      preview_ai_inventory_update: { Args: { p_operation_id: string; p_items: unknown; p_conversation_id?: string | null }; Returns: unknown };
+      approve_ai_inventory_update: { Args: { p_operation_id: string; p_review_digest: string }; Returns: unknown };
+      execute_ai_inventory_update: { Args: { p_operation_id: string; p_review_digest: string }; Returns: unknown };
+      get_ai_inventory_operation: { Args: { p_operation_id: string }; Returns: unknown };
+      record_ai_agent_run: {
+        Args: {
+          p_conversation_id?: string | null;
+          p_provider?: 'gemini' | 'mock';
+          p_model?: string;
+          p_intent?: string;
+          p_step_count?: number;
+          p_tools_called?: string[];
+          p_input_tokens?: number;
+          p_output_tokens?: number;
+          p_thought_tokens?: number;
+          p_estimated_cost_usd?: number;
+          p_latency_ms?: number;
+          p_outcome?: 'completed' | 'clarify' | 'rate_limited' | 'timeout' | 'failed' | 'aborted';
+          p_error_code?: string | null;
+        };
+        Returns: string;
+      };
+      purge_expired_ai_conversations: { Args: { p_days?: number }; Returns: number };
       receive_stock_at_cost: { Args: { p_receipt_id: string; p_product_id: string; p_warehouse_id: string; p_quantity: number; p_unit_cost: number; p_notes?: string | null }; Returns: number };
       receive_expiring_stock_at_cost: { Args: { p_receipt_id: string; p_product_id: string; p_warehouse_id: string; p_quantity: number; p_unit_cost: number; p_expiry_date: string; p_batch_number?: string | null; p_notes?: string | null }; Returns: number };
       create_warehouse_memo: { Args: { p_warehouse: string; p_direction: string; p_reference: string; p_items: Array<{ product_id: string; quantity: number }>; p_send?: boolean }; Returns: string };

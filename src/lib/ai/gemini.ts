@@ -3,7 +3,17 @@ import { z } from 'zod';
 import { STOCK_UNITS } from '@/lib/industries';
 import type { ImportRow } from '@/lib/imports/preview';
 import { GeminiRequestError, type GeminiFailureCode } from './gemini-error';
-import type { AIProvider, BusinessAggregate, Insight } from './types';
+import type {
+  AIProvider,
+  BusinessAggregate,
+  GeminiStepResponse,
+  GeminiTokenUsage,
+  GeminiToolCall,
+  GeminiToolDeclaration,
+  GeminiTurnMessage,
+  Insight,
+  SupportedAudioMime,
+} from './types';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
 const endpoint = 'https://generativelanguage.googleapis.com/v1beta/interactions';
@@ -35,10 +45,20 @@ const insightsSchema = z.object({
   }).strict()).max(8),
 }).strict();
 const transcriptSchema = z.object({ transcript: z.string().max(20_000) }).strict();
+const multilingualTranscriptSchema = z.object({
+  transcript: z.string().max(20_000),
+  detectedLanguage: z.enum(['en', 'pcm', 'ha', 'mixed', 'unknown']),
+}).strict();
 
 const interactionSchema = z.object({
   status: z.string(),
-  steps: z.array(z.object({ type: z.string(), content: z.unknown().optional() })).max(20).optional(),
+  steps: z.array(z.object({
+    type: z.string(),
+    id: z.string().optional(),
+    name: z.string().optional(),
+    arguments: z.unknown().optional(),
+    content: z.unknown().optional(),
+  })).max(32).optional(),
   usage: z.unknown().optional(),
 });
 const textBlocksSchema = z.array(z.object({
@@ -96,7 +116,7 @@ function draftRows(rows: z.infer<typeof rowSchema>[], invoice = false): ImportRo
 }
 
 type InputPart = { type: 'text'; text: string } | { type: 'image' | 'audio'; mime_type: string; data: string };
-type InteractionPurpose = 'inventory' | 'stock_photo' | 'invoice_photo' | 'transcription' | 'insights';
+type InteractionPurpose = 'inventory' | 'stock_photo' | 'invoice_photo' | 'transcription' | 'insights' | 'agent_step';
 
 export { GeminiRequestError };
 
@@ -146,6 +166,75 @@ function modelText(interaction: z.infer<typeof interactionSchema>) {
   return text;
 }
 
+function parseUsage(raw: unknown): GeminiTokenUsage {
+  const parsed = usageSchema.safeParse(raw).data;
+  return {
+    inputTokens: parsed?.total_input_tokens ?? 0,
+    outputTokens: parsed?.total_output_tokens ?? 0,
+    thoughtTokens: parsed?.total_thought_tokens ?? 0,
+  };
+}
+
+function extractToolStepResult(interaction: z.infer<typeof interactionSchema>): GeminiStepResponse {
+  if (interaction.status === 'incomplete') throw new GeminiRequestError('incomplete');
+  if (interaction.status !== 'completed' && interaction.status !== 'requires_action') {
+    throw new GeminiRequestError('refused');
+  }
+
+  const usage = parseUsage(interaction.usage);
+  const steps = interaction.steps ?? [];
+  const calls: GeminiToolCall[] = [];
+  const textChunks: string[] = [];
+
+  for (const step of steps) {
+    if (step.type === 'thought') continue;
+    if (step.type === 'function_call') {
+      if (typeof step.name !== 'string' || !step.name) throw new GeminiRequestError('invalid');
+      const args = step.arguments && typeof step.arguments === 'object' && !Array.isArray(step.arguments)
+        ? (step.arguments as Record<string, unknown>)
+        : {};
+      calls.push({
+        id: step.id || `call_${calls.length + 1}`,
+        name: step.name,
+        arguments: args,
+      });
+      continue;
+    }
+    if (step.type === 'model_output') {
+      if (Array.isArray(step.content)) {
+        for (const block of step.content) {
+          if (!block || typeof block !== 'object') throw new GeminiRequestError('invalid');
+          const part = block as Record<string, unknown>;
+          if (part.type === 'text' && typeof part.text === 'string') {
+            textChunks.push(part.text);
+          } else if (part.type === 'function_call' && typeof part.name === 'string') {
+            const args = part.arguments && typeof part.arguments === 'object' && !Array.isArray(part.arguments)
+              ? (part.arguments as Record<string, unknown>)
+              : {};
+            calls.push({
+              id: typeof part.id === 'string' && part.id ? part.id : `call_${calls.length + 1}`,
+              name: part.name,
+              arguments: args,
+            });
+          } else {
+            throw new GeminiRequestError('invalid');
+          }
+        }
+      }
+      continue;
+    }
+    throw new GeminiRequestError('invalid');
+  }
+
+  if (calls.length > 0) {
+    return { kind: 'tool_calls', calls, usage };
+  }
+
+  const reply = textChunks.join('').trim();
+  if (!reply) throw new GeminiRequestError('refused');
+  return { kind: 'final', reply, usage };
+}
+
 // Keep Gemini's generation grammar small. Enforce application limits and
 // exact fields with the original Zod schema after reading the response.
 function generationSchema(schema: z.ZodType) {
@@ -159,6 +248,10 @@ function generationSchema(schema: z.ZodType) {
   });
   delete result.$schema;
   return result;
+}
+
+function sleep(ms: number) {
+  return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
 export class GeminiProvider implements AIProvider {
@@ -256,6 +349,131 @@ export class GeminiProvider implements AIProvider {
     const transcript = result.transcript.trim();
     if (!transcript) throw new Error('No stock words were detected. Try another recording or type the list.');
     return transcript;
+  }
+
+  async transcribeAudio(input: {
+    bytes: Uint8Array;
+    mimeType: SupportedAudioMime;
+    languageHint?: 'en' | 'pcm' | 'ha' | 'auto';
+  }): Promise<{ transcript: string; detectedLanguage: 'en' | 'pcm' | 'ha' | 'mixed' | 'unknown' }> {
+    if (!input.bytes.length || input.bytes.length > maxMediaSize) {
+      throw new Error('Choose a supported voice recording under 2 MB.');
+    }
+    const normalizedMime = input.mimeType === 'audio/mp4' ? 'audio/m4a' : input.mimeType;
+    const base64 = Buffer.from(input.bytes).toString('base64');
+    const hintInstruction = input.languageHint && input.languageHint !== 'auto'
+      ? `The merchant prefers language hint "${input.languageHint}" (en=English, pcm=Nigerian Pidgin, ha=Hausa).`
+      : 'The merchant may speak English, Nigerian Pidgin, Hausa, or code-switch between them.';
+
+    const result = await this.generate(
+      'transcription',
+      multilingualTranscriptSchema,
+      `Transcribe this Nigerian retail merchant voice note accurately. ${hintInstruction} Preserve brand names, Naira (₦) amounts, numbers, and Nigerian retail units (bag, carton, crate, mudu, tiya, dozen, pack, roll, keg, bale, bottle, tablet, vial, piece, kg, L). Leave transcript empty if no intelligible speech is heard.`,
+      [
+        { type: 'text', text: 'Transcribe the merchant voice recording and detect the primary language.' },
+        { type: 'audio', mime_type: normalizedMime, data: base64 },
+      ],
+      3000,
+    );
+
+    return {
+      transcript: result.transcript.trim(),
+      detectedLanguage: result.detectedLanguage,
+    };
+  }
+
+  async runToolStep(input: {
+    systemInstruction: string;
+    messages: GeminiTurnMessage[];
+    tools: GeminiToolDeclaration[];
+    maxOutputTokens: number;
+  }): Promise<GeminiStepResponse> {
+    const started = Date.now();
+    const backoffMs = [400, 1200];
+    let lastError: GeminiRequestError = new GeminiRequestError('network');
+    let outcome: GeminiFailureCode | 'completed' = 'invalid';
+    let lastUsage: z.infer<typeof usageSchema> | undefined;
+
+    for (let attempt = 0; attempt <= backoffMs.length; attempt++) {
+      const signal = AbortSignal.timeout(timeoutMs);
+      try {
+        let response: Response;
+        try {
+          response = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              'x-goog-api-key': this.apiKey,
+              'Content-Type': 'application/json',
+              'Api-Revision': apiRevision,
+            },
+            redirect: 'error',
+            signal,
+            body: JSON.stringify({
+              model: this.model,
+              store: false,
+              system_instruction: `${input.systemInstruction} ${instructions}`,
+              input: input.messages.map(msg => ({
+                role: msg.role,
+                content: msg.parts,
+              })),
+              tools: input.tools.map(tool => ({
+                type: 'function',
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.parameters,
+              })),
+              generation_config: { max_output_tokens: input.maxOutputTokens },
+            }),
+          });
+        } catch {
+          throw new GeminiRequestError(signal.aborted ? 'timeout' : 'network');
+        }
+
+        if (response.status === 429) throw new GeminiRequestError('busy');
+        if ([400, 401, 403, 404].includes(response.status)) throw new GeminiRequestError('configuration');
+        if (!response.ok) throw new GeminiRequestError('network');
+
+        let data: unknown;
+        try {
+          data = await response.json();
+        } catch {
+          throw new GeminiRequestError(signal.aborted ? 'timeout' : 'invalid');
+        }
+        const parsed = interactionSchema.safeParse(data);
+        if (!parsed.success) throw new GeminiRequestError('invalid');
+        lastUsage = usageSchema.safeParse(parsed.data.usage).data;
+
+        const stepResponse = extractToolStepResult(parsed.data);
+        outcome = 'completed';
+        console.info('[ai.gemini]', {
+          purpose: 'agent_step',
+          model: this.model,
+          outcome,
+          duration_ms: Date.now() - started,
+          ...lastUsage,
+        });
+        return stepResponse;
+      } catch (error) {
+        const mapped = error instanceof GeminiRequestError ? error : new GeminiRequestError('invalid');
+        lastError = mapped;
+        outcome = mapped.code;
+        const canRetry = (mapped.code === 'network' || mapped.code === 'busy') && attempt < backoffMs.length;
+        if (canRetry) {
+          await sleep(backoffMs[attempt]);
+          continue;
+        }
+        console.info('[ai.gemini]', {
+          purpose: 'agent_step',
+          model: this.model,
+          outcome,
+          duration_ms: Date.now() - started,
+          ...lastUsage,
+        });
+        throw mapped;
+      }
+    }
+
+    throw lastError;
   }
 
   async insights(data: BusinessAggregate, question?: string): Promise<Insight[]> {

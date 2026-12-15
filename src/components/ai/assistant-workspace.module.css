@@ -1,0 +1,584 @@
+.shell {
+  --ws-bg: var(--c-bg);
+  --ws-surface: var(--c-surface);
+  --ws-surface-alt: var(--c-surfaceAlt);
+  --ws-border: var(--c-border);
+  --ws-border-strong: var(--c-borderStrong);
+  --ws-ink: var(--c-text);
+  --ws-muted: var(--c-textMuted);
+  --ws-primary: var(--c-primary);
+  --ws-primary-fg: var(--c-primaryFg);
+  --ws-primary-hover: var(--c-primaryHover);
+  --ws-tint: color-mix(in oklch, var(--c-primary) 9%, var(--c-surface));
+  --ws-warn-bg: color-mix(in oklch, var(--c-warn) 12%, var(--c-surface));
+  --ws-warn-border: color-mix(in oklch, var(--c-warn) 38%, var(--c-border));
+  --ws-warn-ink: var(--c-warn-ink);
+  --ws-success-bg: color-mix(in oklch, var(--c-success) 12%, var(--c-surface));
+  --ws-success-ink: var(--c-success-ink);
+  --ws-danger-bg: color-mix(in oklch, var(--c-danger) 8%, var(--c-surface));
+  --ws-danger-ink: var(--c-danger-ink);
+
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: calc(100dvh - var(--header-h, 60px) - 2rem);
+  border: 1px solid var(--ws-border);
+  border-radius: 14px;
+  background: var(--ws-bg);
+  color: var(--ws-ink);
+  font-family: var(--font-body);
+  overflow: hidden;
+}
+
+.shell :where(button, a, input, select, textarea, summary) {
+  touch-action: manipulation;
+}
+
+.shell :where(button, a, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--ws-primary);
+  outline-offset: 2px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Top Bar (48px compact bar) ───────────────────────────────────────────── */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-height: 48px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--ws-border);
+  background: var(--ws-surface);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.topbarBrand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.topbarTitle {
+  font-family: var(--font-head);
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--ws-ink);
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topbarControls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.iconBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface);
+  color: var(--ws-ink);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.iconBtn:hover:not(:disabled) {
+  background: var(--ws-surface-alt);
+  border-color: var(--ws-border-strong);
+}
+
+.iconBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.contextPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface-alt);
+  color: var(--ws-muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.statusDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--c-success);
+  flex-shrink: 0;
+}
+
+.statusDot[data-offline='true'] {
+  background: var(--c-warn);
+}
+
+/* ── Split Command Canvas (Desktop >= 1024px) ─────────────────────────────── */
+.split {
+  display: grid;
+  grid-template-columns: minmax(360px, 38%) minmax(0, 62%);
+  flex: 1;
+  min-height: 0;
+}
+
+.chatColumn {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-inline-end: 1px solid var(--ws-border);
+  background: var(--ws-surface);
+}
+
+.canvasColumn {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px 32px;
+  background: var(--ws-bg);
+}
+
+/* ── Mobile Canvas Sticky Pill + Inline Summary (< 1024px) ────────────────── */
+.mobileCanvasPillBar {
+  display: none;
+}
+
+.mobileCanvasSummaryCard {
+  display: none;
+}
+
+@media (max-width: 1023px) {
+  .shell {
+    min-height: calc(100dvh - var(--header-h, 60px) - 0.75rem);
+    border-radius: 10px;
+    overflow: visible;
+  }
+
+  .split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .chatColumn {
+    border-inline-end: 0;
+    min-height: calc(100dvh - var(--header-h, 60px) - 7rem);
+  }
+
+  .canvasColumn {
+    display: none;
+  }
+
+  .mobileCanvasPillBar {
+    position: sticky;
+    top: 0;
+    z-index: 15;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--ws-border);
+    background: color-mix(in oklch, var(--ws-surface) 92%, transparent);
+    backdrop-filter: blur(12px);
+  }
+
+  .mobileCanvasPillBtn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in oklch, var(--ws-primary) 35%, var(--ws-border));
+    background: var(--ws-tint);
+    color: var(--ws-ink);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .mobileCanvasSummaryCard {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 12px 14px 4px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--ws-border);
+    background: var(--ws-surface-alt);
+  }
+
+  .shell :is(input, select, textarea) {
+    font-size: 16px;
+  }
+}
+
+/* ── Chat Pane internals ──────────────────────────────────────────────────── */
+.chatScroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.offlineBanner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 12px 16px 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--ws-warn-border);
+  background: var(--ws-warn-bg);
+  color: var(--ws-warn-ink);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.emptyHero {
+  margin: auto 0;
+  padding: 20px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.emptyHero h2 {
+  font-family: var(--font-head);
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--ws-ink);
+}
+
+.emptyHero p {
+  color: var(--ws-muted);
+  font-size: 14px;
+  line-height: 1.5;
+  max-width: 48ch;
+}
+
+.starterGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px;
+}
+
+.starterChip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-bg);
+  color: var(--ws-ink);
+  font-size: 13px;
+  font-weight: 550;
+  text-align: start;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.starterChip:hover:not(:disabled) {
+  background: var(--ws-tint);
+  border-color: var(--ws-border-strong);
+}
+
+.starterChip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.messageRow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 92%;
+}
+
+.messageRow[data-role='user'] {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.messageRow[data-role='assistant'],
+.messageRow[data-role='system'] {
+  align-self: flex-start;
+  align-items: flex-start;
+}
+
+.bubble {
+  padding: 11px 14px;
+  border-radius: 12px;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.messageRow[data-role='user'] .bubble {
+  background: var(--ws-primary);
+  color: var(--ws-primary-fg);
+  border-bottom-right-radius: 4px;
+}
+
+:global(.dark) .messageRow[data-role='user'] .bubble {
+  background: color-mix(in oklch, var(--c-primary) 58%, var(--c-bg));
+  color: var(--c-text);
+}
+
+.messageRow[data-role='assistant'] .bubble {
+  background: var(--ws-surface-alt);
+  color: var(--ws-ink);
+  border: 1px solid var(--ws-border);
+  border-bottom-left-radius: 4px;
+}
+
+.messageActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.actionPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface);
+  color: var(--ws-ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.actionPill:hover:not(:disabled) {
+  background: var(--ws-tint);
+  border-color: var(--ws-primary);
+}
+
+.stepPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-tint);
+  color: var(--ws-ink);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.stepDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ws-primary);
+  animation: ws-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes ws-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+/* ── Sticky Frosted Bottom Composer ───────────────────────────────────────── */
+.composerWrap {
+  position: sticky;
+  bottom: 0;
+  z-index: 10;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--ws-border);
+  background: color-mix(in oklch, var(--ws-surface) 88%, transparent);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.attachmentChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface-alt);
+  font-size: 12px;
+  color: var(--ws-ink);
+}
+
+.composerRow {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.composerInput {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  max-height: 140px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-bg);
+  color: var(--ws-ink);
+  font-size: 16px;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+@media (min-width: 768px) {
+  .composerInput {
+    font-size: 14px;
+  }
+}
+
+.sendBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: var(--ws-primary);
+  color: var(--ws-primary-fg);
+  font-size: 13px;
+  font-weight: 600;
+  border: 0;
+  cursor: pointer;
+}
+
+.sendBtn:hover:not(:disabled) {
+  background: var(--ws-primary-hover);
+}
+
+.sendBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ── Right Canvas Empty / Panels ──────────────────────────────────────────── */
+.canvasEmptyCard {
+  max-width: 680px;
+  margin: 24px auto;
+  padding: 28px;
+  border-radius: 14px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.canvasEmptyCard h2 {
+  font-family: var(--font-head);
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.canvasEmptyCard p {
+  color: var(--ws-muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.quickLaunchGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.quickLaunchBtn {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 60px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-bg);
+  color: var(--ws-ink);
+  text-align: start;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.quickLaunchBtn:hover:not(:disabled) {
+  background: var(--ws-tint);
+  border-color: var(--ws-border-strong);
+}
+
+.quickLaunchBtn strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.quickLaunchBtn small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--ws-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stepDot {
+    animation: none;
+  }
+  .iconBtn,
+  .starterChip,
+  .actionPill,
+  .quickLaunchBtn {
+    transition: none;
+  }
+}
