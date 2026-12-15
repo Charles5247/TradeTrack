@@ -468,13 +468,19 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
           break;
         }
 
-        // Model called one or more tools
-        const modelParts: GeminiTurnPart[] = stepResponse.calls.map(call => ({
-          type: 'function_call',
-          id: call.id,
-          name: call.name,
-          arguments: call.arguments,
-        }));
+        // Model called one or more tools — preserve Gemini thought signatures when present
+        const modelParts: GeminiTurnPart[] = [
+          ...(stepResponse.thoughtSignatures ?? []).map(signature => ({
+            type: 'thought' as const,
+            signature,
+          })),
+          ...stepResponse.calls.map(call => ({
+            type: 'function_call' as const,
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments,
+          })),
+        ];
         messages.push({ role: 'model', parts: modelParts });
 
         const resultParts: GeminiTurnPart[] = [];

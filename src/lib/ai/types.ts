@@ -48,6 +48,7 @@ export interface GeminiToolDeclaration {
 export type GeminiTurnPart =
   | { type: 'text'; text: string }
   | { type: 'image'; mime_type: string; data: string }
+  | { type: 'thought'; signature?: string }
   | { type: 'function_call'; id?: string; name: string; arguments: Record<string, unknown> }
   | { type: 'function_result'; call_id?: string; name: string; result: unknown; is_error?: boolean };
 
@@ -72,6 +73,7 @@ export type GeminiStepResponse =
   | {
       kind: 'tool_calls';
       calls: GeminiToolCall[];
+      thoughtSignatures?: string[];
       usage: GeminiTokenUsage;
     }
   | {

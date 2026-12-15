@@ -370,6 +370,80 @@ export async function startAudioCapture(
       reject(err);
     };
 
+function encodeMonoPcmWav(samples: Float32Array, sampleRate: number): Blob {
+  const byteLength = 44 + samples.length * 2;
+  const buffer = new ArrayBuffer(byteLength);
+  const view = new DataView(buffer);
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+  let pos = 44;
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    pos += 2;
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+async function convertWebmToWavIfPossible(
+  blob: Blob,
+  mimeType: string,
+  maxBytes: number,
+): Promise<{ blob: Blob; mimeType: string }> {
+  if (!mimeType.toLowerCase().startsWith('audio/webm') || blob.size === 0) {
+    return { blob, mimeType };
+  }
+  if (typeof window === 'undefined' || typeof blob.arrayBuffer !== 'function') {
+    return { blob, mimeType };
+  }
+  const AudioCtx = window.AudioContext
+    ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return { blob, mimeType };
+
+  let ctx: AudioContext | null = null;
+  try {
+    ctx = new AudioCtx();
+    if (typeof ctx.decodeAudioData !== 'function') return { blob, mimeType };
+    const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+    const targetRate = 12_000;
+    const ratio = decoded.sampleRate / targetRate;
+    const outLength = Math.max(1, Math.floor(decoded.length / ratio));
+    const channels = decoded.numberOfChannels;
+    const mono = new Float32Array(outLength);
+    for (let i = 0; i < outLength; i += 1) {
+      const srcIdx = Math.min(decoded.length - 1, Math.floor(i * ratio));
+      let sum = 0;
+      for (let ch = 0; ch < channels; ch += 1) {
+        sum += decoded.getChannelData(ch)[srcIdx] ?? 0;
+      }
+      mono[i] = sum / Math.max(1, channels);
+    }
+    const wavBlob = encodeMonoPcmWav(mono, targetRate);
+    if (wavBlob.size > 44 && wavBlob.size <= maxBytes) {
+      return { blob: wavBlob, mimeType: 'audio/wav' };
+    }
+    return { blob, mimeType };
+  } catch {
+    return { blob, mimeType };
+  } finally {
+    if (ctx) void ctx.close().catch(() => {});
+  }
+}
+
     recorder.onstop = () => {
       const durationMs = getElapsedMs();
       cleanupResources();
@@ -381,17 +455,19 @@ export async function startAudioCapture(
         });
         return;
       }
-      const blob = new Blob(chunks, { type: resolvedMime });
-      const result: AudioCaptureResult = {
-        blob,
-        mimeType: resolvedMime,
-        durationMs,
-        ...(autoStopReason ? { autoStopReason } : {}),
-      };
-      if (autoStopReason) {
-        options.onAutoStop?.(result);
-      }
-      resolve(result);
+      const rawBlob = new Blob(chunks, { type: resolvedMime });
+      void convertWebmToWavIfPossible(rawBlob, resolvedMime, maxBytes).then(({ blob, mimeType }) => {
+        const result: AudioCaptureResult = {
+          blob,
+          mimeType,
+          durationMs,
+          ...(autoStopReason ? { autoStopReason } : {}),
+        };
+        if (autoStopReason) {
+          options.onAutoStop?.(result);
+        }
+        resolve(result);
+      });
     };
   });
 

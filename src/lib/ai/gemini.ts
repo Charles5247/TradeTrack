@@ -56,6 +56,7 @@ const interactionSchema = z.object({
     type: z.string(),
     id: z.string().optional(),
     name: z.string().optional(),
+    signature: z.string().optional(),
     arguments: z.unknown().optional(),
     content: z.unknown().optional(),
   })).max(32).optional(),
@@ -184,10 +185,16 @@ function extractToolStepResult(interaction: z.infer<typeof interactionSchema>): 
   const usage = parseUsage(interaction.usage);
   const steps = interaction.steps ?? [];
   const calls: GeminiToolCall[] = [];
+  const thoughtSignatures: string[] = [];
   const textChunks: string[] = [];
 
   for (const step of steps) {
-    if (step.type === 'thought') continue;
+    if (step.type === 'thought') {
+      if (typeof step.signature === 'string' && step.signature) {
+        thoughtSignatures.push(step.signature);
+      }
+      continue;
+    }
     if (step.type === 'function_call') {
       if (typeof step.name !== 'string' || !step.name) throw new GeminiRequestError('invalid');
       const args = step.arguments && typeof step.arguments === 'object' && !Array.isArray(step.arguments)
@@ -227,12 +234,68 @@ function extractToolStepResult(interaction: z.infer<typeof interactionSchema>): 
   }
 
   if (calls.length > 0) {
-    return { kind: 'tool_calls', calls, usage };
+    return {
+      kind: 'tool_calls',
+      calls,
+      ...(thoughtSignatures.length > 0 ? { thoughtSignatures } : {}),
+      usage,
+    };
   }
 
   const reply = textChunks.join('').trim();
   if (!reply) throw new GeminiRequestError('refused');
   return { kind: 'final', reply, usage };
+}
+
+// Convert internal turn messages into the steps-based Interactions API (2026-05-20)
+// `step_list` input format so user inputs, model outputs, thought signatures,
+// function calls, and function results are accepted cleanly on live Gemini models.
+function messagesToStepList(messages: GeminiTurnMessage[]): Array<Record<string, unknown>> {
+  const stepList: Array<Record<string, unknown>> = [];
+
+  for (const msg of messages) {
+    const contentParts: Array<Record<string, unknown>> = [];
+    const flushContent = () => {
+      if (contentParts.length === 0) return;
+      stepList.push({
+        type: msg.role === 'user' ? 'user_input' : 'model_output',
+        content: contentParts.splice(0, contentParts.length),
+      });
+    };
+
+    for (const part of msg.parts) {
+      if (part.type === 'text') {
+        contentParts.push({ type: 'text', text: part.text });
+      } else if (part.type === 'image') {
+        contentParts.push({ type: 'image', mime_type: part.mime_type, data: part.data });
+      } else if (part.type === 'thought') {
+        flushContent();
+        if (part.signature) {
+          stepList.push({ type: 'thought', signature: part.signature });
+        }
+      } else if (part.type === 'function_call') {
+        flushContent();
+        stepList.push({
+          type: 'function_call',
+          ...(part.id ? { id: part.id } : {}),
+          name: part.name,
+          arguments: part.arguments,
+        });
+      } else if (part.type === 'function_result') {
+        flushContent();
+        stepList.push({
+          type: 'function_result',
+          ...(part.call_id ? { call_id: part.call_id } : {}),
+          name: part.name,
+          result: typeof part.result === 'string' ? part.result : JSON.stringify(part.result ?? {}),
+        });
+      }
+    }
+
+    flushContent();
+  }
+
+  return stepList;
 }
 
 // Keep Gemini's generation grammar small. Enforce application limits and
@@ -412,10 +475,7 @@ export class GeminiProvider implements AIProvider {
               model: this.model,
               store: false,
               system_instruction: `${input.systemInstruction} ${instructions}`,
-              input: input.messages.map(msg => ({
-                role: msg.role,
-                content: msg.parts,
-              })),
+              input: messagesToStepList(input.messages),
               tools: input.tools.map(tool => ({
                 type: 'function',
                 name: tool.name,
