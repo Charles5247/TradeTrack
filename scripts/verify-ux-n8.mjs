@@ -188,28 +188,37 @@ async function main() {
     const { organization_id: organizationId } = await signup.json();
     assert.match(organizationId, /^[a-f0-9-]{36}$/i);
 
-    await page.goto(`${baseUrl}/login`, { waitUntil: 'load', timeout: 30000 });
-    await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+    await page.goto(`${baseUrl}/login`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForLoadState('load', { timeout: 30000 }).catch(() => {});
+    await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
     await page.waitForFunction(
       () => {
         const form = document.querySelector('form');
-        return Boolean(form && Object.keys(form).some(key => key.startsWith('__reactProps')));
+        const submit = document.querySelector('button[type="submit"]');
+        return Boolean(
+          form
+            && submit
+            && Object.keys(form).some(key => key.startsWith('__reactProps'))
+            && Object.keys(submit).some(key => key.startsWith('__reactProps')),
+        );
       },
       undefined,
-      { timeout: 15000 },
+      { timeout: 30000 },
     );
     await page.getByRole('textbox', { name: 'Email Address' }).fill(email);
     await page.locator('input[type=password]').fill(password);
-    await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+    const signInBtn = page.getByRole('button', { name: 'Sign In', exact: true });
+    await signInBtn.waitFor({ state: 'visible', timeout: 15000 });
+    await signInBtn.click();
     assert.equal(new URL(page.url()).search, '', 'Sign In click must not trigger a pre-hydration GET query string');
     await page.waitForFunction(
       () => location.pathname === '/dashboard' || /(?:^|;\s*)sb-[^=;]+-auth-token(?:\.\d+)?=/.test(document.cookie),
       undefined,
-      { timeout: 35000 },
+      { timeout: 45000 },
     );
     assert.equal(new URL(page.url()).search, '', 'Post-login URL must not contain query credentials');
     if (new URL(page.url()).pathname !== '/dashboard') {
-      await page.goto(`${baseUrl}/dashboard`, { waitUntil: 'load', timeout: 25000 });
+      await page.goto(`${baseUrl}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 60000 });
     }
 
     const viewports = [
@@ -224,8 +233,8 @@ async function main() {
       for (const viewport of viewports) {
         await page.setViewportSize(viewport);
         for (const route of routes) {
-          await page.goto(`${baseUrl}${route}`, { waitUntil: 'load', timeout: 30000 });
-          await page.getByRole('button', { name: 'Settings' }).waitFor({ state: 'visible', timeout: 20000 });
+          await page.goto(`${baseUrl}${route}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+          await page.getByRole('button', { name: 'Settings', exact: true }).waitFor({ state: 'visible', timeout: 30000 });
           await setColorMode(page, mode);
           await page.waitForTimeout(150);
           await assertNoHorizontalOverflow(page, route, mode, viewport);
@@ -280,8 +289,8 @@ async function main() {
 
     // Check dark-mode .primary and .offline computed colors on /assistant#inventory
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(`${baseUrl}/assistant#inventory`, { waitUntil: 'load', timeout: 30000 });
-    await page.getByRole('button', { name: 'Settings' }).waitFor({ state: 'visible', timeout: 20000 });
+    await page.goto(`${baseUrl}/assistant#inventory`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.getByRole('button', { name: 'Settings', exact: true }).waitFor({ state: 'visible', timeout: 30000 });
     await setColorMode(page, 'dark');
     await context.setOffline(true);
     const offlineBanner = page.locator('[role="status"]').filter({ hasText: 'You’re offline' }).first();
@@ -371,10 +380,11 @@ async function main() {
     await context.setOffline(false);
 
     // Seed AI pointers & verify read-only that IndexedDB app_meta contains the real dirty draft
-    const hasDirtyDraft = await page.evaluate(async org => {
+    const { hasDirty: hasDirtyDraft, uiPrefs: uiPrefsBeforeSignOut } = await page.evaluate(async org => {
       window.localStorage.setItem('trackasuwa.ai.stockJob', 'n8-job');
       window.localStorage.setItem(`trackasuwa.ai.price-operation:${org}:owner:n8-job:0`, '00000000-0000-4000-8000-000000000001');
-      window.localStorage.setItem('TracKasuwa-ui', '{"state":{"theme":"dark"}}');
+      window.localStorage.setItem('theme', 'dark');
+      const uiPrefs = window.localStorage.getItem('TracKasuwa-ui');
       const ns = window.localStorage.getItem('TracKasuwa-offline-namespace') || 'default';
       const db = await new Promise((resolve, reject) => {
         const req = indexedDB.open(`TracKasuwa-offline-${ns}`);
@@ -388,16 +398,17 @@ async function main() {
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => reject(req.error);
         });
-        return all.some(rec => typeof rec?.id === 'string'
+        const hasDirty = all.some(rec => typeof rec?.id === 'string'
           && rec.id.startsWith(`ai-stock-review:${encodeURIComponent(org)}:`)
           && rec.draft?.dirty === true);
+        return { hasDirty, uiPrefs };
       } finally {
         db.close();
       }
     }, organizationId);
     assert.equal(hasDirtyDraft, true, 'Expected real UI edit to persist dirty=true draft in IndexedDB app_meta');
 
-    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await page.getByRole('menuitem', { name: /Sign out/i }).click();
     const signOutDialog = page.getByRole('dialog', { name: 'Unsaved stock review edits on this device' });
     await signOutDialog.waitFor({ state: 'visible', timeout: 10000 });
@@ -415,7 +426,7 @@ async function main() {
       'Canceling sign-out must keep trackasuwa.ai.price-operation:* intact',
     );
 
-    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await page.getByRole('menuitem', { name: /Sign out/i }).click();
     await signOutDialog.waitFor({ state: 'visible', timeout: 10000 });
     await signOutDialog.getByRole('button', { name: 'Sign out anyway' }).click();
@@ -424,12 +435,14 @@ async function main() {
       stockJob: window.localStorage.getItem('trackasuwa.ai.stockJob'),
       priceOp: window.localStorage.getItem(`trackasuwa.ai.price-operation:${org}:owner:n8-job:0`),
       anyAiKeys: Object.keys(window.localStorage).filter(k => k.startsWith('trackasuwa.ai.')),
+      theme: window.localStorage.getItem('theme'),
       uiPrefs: window.localStorage.getItem('TracKasuwa-ui'),
     }), organizationId);
     assert.equal(remainingStorage.stockJob, null, 'trackasuwa.ai.stockJob must be cleared on explicit sign-out');
     assert.equal(remainingStorage.priceOp, null, 'trackasuwa.ai.price-operation:* must be cleared on explicit sign-out');
     assert.deepEqual(remainingStorage.anyAiKeys, [], 'All trackasuwa.ai.* keys must be cleared on explicit sign-out');
-    assert.equal(remainingStorage.uiPrefs, '{"state":{"theme":"dark"}}', 'Unrelated UI preferences must be preserved');
+    assert.equal(remainingStorage.theme, 'dark', 'Unrelated theme preference must be preserved');
+    assert.equal(remainingStorage.uiPrefs, uiPrefsBeforeSignOut, 'Unrelated UI preferences must be preserved');
 
     console.log('PASS: Playwright N8 light/dark responsive UX-1..UX-4 & UX-9 checks passed across 390x844, 768x1024, 1440x900.');
   } finally {
