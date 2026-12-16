@@ -10,6 +10,8 @@ import React, { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { PlanRecommendation } from '@/components/subscriptions/plan-recommendation';
 import { PaymentReturn } from '@/components/subscriptions/payment-return';
+import { LifetimeOfferPanel } from '@/components/subscriptions/lifetime-offer-panel';
+import { LifetimeOfferAdmin } from '@/components/subscriptions/lifetime-offer-admin';
 import {
   CreditCard,
   CheckCircle,
@@ -89,7 +91,7 @@ interface Subscription {
   plan_id: string;
   status: "active" | "expired" | "cancelled" | "trial";
   starts_at: string;
-  expires_at: string;
+  expires_at: string | null;
   created_at: string;
   billing_cycle?: string;
   plan?: Plan;
@@ -644,10 +646,10 @@ export default function SubscriptionsPage() {
             <div className="pointer-events-none absolute -right-16 -top-16 h-64 w-64 rounded-full bg-[var(--c-accent)] opacity-20 blur-3xl" />
             {isLoading ? <Skeleton className="h-64" /> : <div className="relative space-y-6">
               <div><span className="rounded-full bg-primary-foreground/10 px-3 py-1 text-xs"><TranslatedText text={"Current plan"} /></span><h2 className="mt-4 font-[family-name:var(--font-head)] text-4xl font-bold tracking-tight sm:text-5xl">{subscription?.plan?.name || 'Choose your plan'}</h2><p className="mt-2 text-sm opacity-80">{subscription ? 'Status: ' + subscription.status : 'Find the right fit for your business.'}</p></div>
-              <dl className="flex flex-wrap items-end gap-x-8 gap-y-4"><div><dt className="sr-only"><TranslatedText text={"Plan price"} /></dt><dd className="text-3xl font-bold">{formatCurrency(subscription?.status === 'trial' ? 0 : (privateOffer && subscription?.plan_id === privateOffer.plan_id ? privateAgreementPrice(Number(privateOffer?.monthly_price ?? 0), (['monthly','quarterly','biannual','yearly'].includes(subscription?.billing_cycle || '') ? subscription?.billing_cycle : 'monthly') as BillingCycle) : billingPrice(subscription?.plan?.price || 0, (['monthly','quarterly','biannual','yearly'].includes(subscription?.billing_cycle || '') ? subscription?.billing_cycle : 'monthly') as BillingCycle)), 'NGN')}</dd><p className="text-xs opacity-75"><TranslatedText text={"per"} />{" "}<TranslatedText text={subscription?.billing_cycle === 'yearly' ? 'year' : subscription?.billing_cycle === 'quarterly' ? '3 months' : subscription?.billing_cycle === 'biannual' ? '6 months' : 'month'} /></p></div><div><dt className="text-xs opacity-75"><TranslatedText text={"Valid until"} /></dt><dd className="mt-1 font-semibold">{subscription?.expires_at ? formatDate(subscription.expires_at) : 'No active period'}</dd></div><div><dt className="text-xs opacity-75"><TranslatedText text={"Renewal"} /></dt><dd className="mt-1 font-semibold"><TranslatedText text={cardRenewal?.status === 'active' ? 'Automatic card renewal' : 'Manual payment'} /></dd></div></dl>
+              <dl className="flex flex-wrap items-end gap-x-8 gap-y-4"><div><dt className="sr-only">Plan price</dt><dd className="text-3xl font-bold">{subscription?.billing_cycle === 'lifetime' ? 'Lifetime' : formatCurrency(subscription?.status === 'trial' ? 0 : (privateOffer && subscription?.plan_id === privateOffer.plan_id ? privateAgreementPrice(Number(privateOffer?.monthly_price ?? 0), (['monthly','quarterly','biannual','yearly'].includes(subscription?.billing_cycle || '') ? subscription?.billing_cycle : 'monthly') as BillingCycle) : billingPrice(subscription?.plan?.price || 0, (['monthly','quarterly','biannual','yearly'].includes(subscription?.billing_cycle || '') ? subscription?.billing_cycle : 'monthly') as BillingCycle)), 'NGN')}</dd>{subscription?.billing_cycle !== 'lifetime' && <p className="text-xs opacity-75">per {subscription?.billing_cycle === 'yearly' ? 'year' : subscription?.billing_cycle === 'quarterly' ? '3 months' : subscription?.billing_cycle === 'biannual' ? '6 months' : 'month'}</p>}</div><div><dt className="text-xs opacity-75">Valid until</dt><dd className="mt-1 font-semibold">{subscription?.billing_cycle === 'lifetime' ? 'No expiry date' : subscription?.expires_at ? formatDate(subscription.expires_at) : 'No active period'}</dd></div><div><dt className="text-xs opacity-75">Renewal</dt><dd className="mt-1 font-semibold">{subscription?.billing_cycle === 'lifetime' ? 'Annual care fee from year two' : cardRenewal?.status === 'active' ? 'Automatic card renewal' : 'Manual payment'}</dd></div></dl>
               {cardRenewal && cardRenewal.status !== 'disabled' && <Button variant="outline" className="border-primary-foreground/30 bg-transparent text-primary-foreground" disabled={stopCardRenewal.isPending} onClick={() => stopCardRenewal.mutate()}>Stop automatic renewal</Button>}
               {cardRenewal?.status === 'action_required' && <p role="alert" className="text-sm">Automatic card renewal needs attention. Please renew manually or authorize a card again.</p>}
-              <div className="flex flex-wrap gap-3"><Button className="bg-primary-foreground text-primary hover:bg-primary-foreground/90" onClick={() => { setActiveTab('plans'); }}><TranslatedText text={"Change plan"} /></Button>{subscription && ['active','trial'].includes(subscription.status) && <Button variant="outline" className="border-primary-foreground/30 bg-transparent text-primary-foreground hover:bg-primary-foreground/10" onClick={() => setCancelOpen(true)}><TranslatedText text={"Cancel subscription"} /></Button>}</div>
+              {subscription?.billing_cycle !== 'lifetime' && <div className="flex flex-wrap gap-3"><Button className="bg-primary-foreground text-primary hover:bg-primary-foreground/90" onClick={() => { setActiveTab('plans'); }}><TranslatedText text={"Change plan"} /></Button>{subscription && ['active','trial'].includes(subscription.status) && <Button variant="outline" className="border-primary-foreground/30 bg-transparent text-primary-foreground hover:bg-primary-foreground/10" onClick={() => setCancelOpen(true)}><TranslatedText text={"Cancel subscription"} /></Button>}</div>}
             </div>}
           </Card>
           <BankAccountPanel organizationId={user?.organization_id} />
@@ -664,6 +666,7 @@ export default function SubscriptionsPage() {
       {/* Plans Tab */}
       {(isPlatformOwner || activeTab === "plans") && (
         <div className="space-y-6">
+          {isPlatformOwner ? <LifetimeOfferAdmin /> : <LifetimeOfferPanel />}
           {!isPlatformOwner && privatePlan && <Card className="border-primary"><CardContent className="flex flex-wrap items-center justify-between gap-4 py-5"><div><p className="font-semibold">Your private agreement</p><p className="text-sm text-muted-foreground">{privatePlan.name} · {formatCurrency(privatePlan.price, 'NGN')} per month. Select a billing period below.</p></div><Button onClick={() => { setCheckoutPlan(privatePlan); setCheckoutPhone(user?.phone || ''); }}>Pay or renew agreement</Button></CardContent></Card>}
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div>

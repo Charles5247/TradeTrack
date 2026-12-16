@@ -4,6 +4,7 @@ import { getZainpayConfig } from '@/lib/zainpay-config';
 import { BILLING_MONTHS, billingPrice, privateAgreementPrice, type BillingCycle } from '@/lib/subscriptions/billing-cycle';
 import { paymentAdmin, checkoutUrl } from '@/lib/subscriptions/zainpay-checkout';
 import { PRIVATE_AGREEMENT_PLAN_ID } from '@/lib/subscriptions/private-plan';
+import { lifetimeOfferEnabled } from '@/lib/subscriptions/lifetime-offer';
 
 function automaticRenewalAvailable(config: ReturnType<typeof getZainpayConfig>): boolean {
   return config.mode === 'live' && Boolean(config.publicKey && (config.defaultZainbox || config.zainboxCode)
@@ -28,6 +29,20 @@ export async function POST(request: NextRequest) {
     if (authError || !user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const { data: profile, error: profileError } = await admin.from('users').select('organization_id,role,phone').eq('id', user.id).single();
     if (profileError || !profile?.organization_id || profile.role !== 'business_owner') return NextResponse.json({ error: 'Only the business owner can purchase a subscription' }, { status: 403 });
+    const { data: activeLifetime, error: activeLifetimeError } = await admin.from('subscriptions')
+      .select('id').eq('organization_id', profile.organization_id)
+      .eq('status', 'active').eq('billing_cycle', 'lifetime').limit(1).maybeSingle();
+    if (activeLifetimeError) return NextResponse.json({ error: 'Unable to check current plan' }, { status: 503 });
+    if (activeLifetime) return NextResponse.json({ error: 'You have lifetime access. Contact support to change your plan.' }, { status: 409 });
+    if (lifetimeOfferEnabled()) {
+      const { data: lifetime, error: lifetimeError } = await admin.from('lifetime_purchases')
+        .select('id,status').eq('organization_id', profile.organization_id)
+        .in('status', ['pending','active']).maybeSingle();
+      if (lifetimeError) return NextResponse.json({ error: 'Unable to check current plan' }, { status: 503 });
+      if (lifetime) return NextResponse.json({ error: lifetime.status === 'pending'
+        ? 'Complete or cancel your lifetime purchase before starting another subscription payment.'
+        : 'You have lifetime access. Contact support to change your plan.' }, { status: 409 });
+    }
     let body: { planId?: string; billingCycle?: string; mobile?: string; autoRenew?: boolean };
     try { body = await request.json(); } catch { return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 }); }
     if (!body || typeof body.planId !== 'string' || !Object.hasOwn(BILLING_MONTHS, body.billingCycle || '')) return NextResponse.json({ error: 'Choose a plan and billing period' }, { status: 400 });

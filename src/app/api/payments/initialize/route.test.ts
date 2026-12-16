@@ -1,6 +1,6 @@
 ﻿import { beforeEach, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-const mocks=vi.hoisted(()=>({getUser:vi.fn(),from:vi.fn(),insert:vi.fn(),fetch:vi.fn(),role:'business_owner',saveError:null as null|{message:string},privateOffer:null as null|{plan_id:string;monthly_price:number},productCount:0,productCountError:false,planLimit:5000}));
+const mocks=vi.hoisted(()=>({getUser:vi.fn(),from:vi.fn(),insert:vi.fn(),fetch:vi.fn(),role:'business_owner',saveError:null as null|{message:string},privateOffer:null as null|{plan_id:string;monthly_price:number},activeLifetime:false,productCount:0,productCountError:false,planLimit:5000}));
 vi.mock('@/lib/subscriptions/zainpay-checkout',async importOriginal=>({
  ...await importOriginal<typeof import('@/lib/subscriptions/zainpay-checkout')>(),
  paymentAdmin:()=>({auth:{getUser:mocks.getUser},from:mocks.from}),
@@ -8,11 +8,13 @@ vi.mock('@/lib/subscriptions/zainpay-checkout',async importOriginal=>({
 vi.mock('@/lib/zainpay-config',()=>({getZainpayConfig:()=>({mode:'live',publicKey:'server-key',baseUrl:'https://api.zainpay.ng',defaultZainbox:'server-box'})}));
 import { GET, POST } from './route';
 beforeEach(()=>{
- vi.clearAllMocks();mocks.role='business_owner';mocks.saveError=null;mocks.privateOffer=null;mocks.productCount=0;mocks.productCountError=false;mocks.planLimit=5000;
+ vi.clearAllMocks();mocks.role='business_owner';mocks.saveError=null;mocks.privateOffer=null;mocks.activeLifetime=false;mocks.productCount=0;mocks.productCountError=false;mocks.planLimit=5000;
  vi.stubEnv('NEXT_PUBLIC_APP_URL','https://trackasuwa.vercel.app');
  mocks.getUser.mockResolvedValue({data:{user:{id:'owner',email:'owner@example.com'}},error:null});
  mocks.insert.mockImplementation(async()=>({error:mocks.saveError}));
- mocks.from.mockImplementation(table=>table==='products'
+ mocks.from.mockImplementation(table=>table==='subscriptions'
+  ? {select:()=>({eq:()=>({eq:()=>({eq:()=>({limit:()=>({maybeSingle:async()=>({error:null,data:mocks.activeLifetime?{id:'lifetime-sub'}:null})})})})})})}
+  : table==='products'
   ? {select:()=>({eq:async()=>({count:mocks.productCountError?null:mocks.productCount,error:mocks.productCountError?{message:'unavailable'}:null})})}
   : ({
   insert:mocks.insert,
@@ -37,6 +39,13 @@ it('derives price, identity and destination on the server, ignoring tampering',a
  expect(body.callBackUrl).toContain('/api/payments/verify?txnRef=TT-');
  expect(body).not.toHaveProperty('callbackUrl');
  expect(body.txnRef).not.toBe('chosen');
+});
+it('blocks a recurring checkout after lifetime activation even when the offer flag is off',async()=>{
+ mocks.activeLifetime=true;
+ const response=await POST(request({planId:'plan-from-db',billingCycle:'monthly'}));
+ expect(response.status).toBe(409);
+ expect(mocks.insert).not.toHaveBeenCalled();
+ expect(mocks.fetch).not.toHaveBeenCalled();
 });
 it('prevents buying a product band below the merchant current count',async()=>{
  mocks.planLimit=200;

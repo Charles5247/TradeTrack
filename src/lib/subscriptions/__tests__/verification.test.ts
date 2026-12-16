@@ -13,6 +13,13 @@ it('restores access after payment beyond an expired trial and removes trial remi
   expect(evaluateVerification(state, now).allowed).toBe(true);
   expect(trialReminderDay(state, now)).toBeNull();
 });
+it('keeps server-confirmed lifetime billing available after trial expiry within the existing offline window', () => {
+  const state = { ...active, serverTime: '2026-02-01T00:00:00Z', trialEndsAt: '2026-01-31T00:00:00Z',
+    validUntil: 'infinity', billingCycle: 'lifetime' };
+  expect(evaluateVerification(state, now).allowed).toBe(true);
+  expect(trialReminderDay(state, now)).toBeNull();
+  expect(evaluateVerification(state, now + 30 * DAY).allowed).toBe(false);
+});
 it('uses server time for the introductory countdown', () => {
   expect(introductionDays({ ...active, serverTime: '2026-01-01T00:00:00Z', trialEndsAt: '2026-01-31T00:00:00Z' })).toBe(30);
   const verifiedJan1 = {

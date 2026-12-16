@@ -37,6 +37,37 @@ export function checkoutUrl(response: unknown): string | null {
 export async function verifyCheckout(reference: string) {
   if (!/^TT-[0-9a-f-]{36}$/i.test(reference)) throw new Error('Invalid checkout reference');
   const admin = paymentAdmin();
+  const { data: lifetime, error: lifetimeError } = await admin.from('lifetime_payment_checkouts')
+    .select('reference,amount_kobo,mode,zainbox_code,status,instalment_id,upgrade_id').eq('reference', reference).maybeSingle();
+  // The table may not exist until the feature-flagged migration is deployed.
+  if (lifetimeError && !['PGRST205','42P01'].includes(lifetimeError.code))
+    throw new Error('Checkout lookup unavailable');
+  if (lifetime) {
+    const checkout = lifetime as CheckoutSnapshot;
+    const config = getZainpayConfig();
+    if (checkout.mode !== config.mode || checkout.zainbox_code !== (config.defaultZainbox || config.zainboxCode)
+      || !config.publicKey) throw new Error('Checkout gateway configuration changed');
+    if (checkout.status === 'paid') {
+      const { data: item } = lifetime.upgrade_id
+        ? await admin.from('lifetime_upgrade_orders').select('purchase_id').eq('id', lifetime.upgrade_id).single()
+        : await admin.from('lifetime_instalments').select('purchase_id').eq('id', lifetime.instalment_id).single();
+      const { data: purchase } = item ? await admin.from('lifetime_purchases').select('status').eq('id', item.purchase_id).single() : { data: null };
+      return { verified: true, subscriptionActivated: purchase?.status === 'active', alreadyProcessed: true };
+    }
+    const response = await fetch(`${config.baseUrl}/virtual-account/wallet/deposit/verify/v2/${encodeURIComponent(reference)}`, {
+      headers: { Authorization: `Bearer ${config.publicKey}` }, cache: 'no-store', signal: AbortSignal.timeout(20000),
+    });
+    if (!response.ok) throw new Error('Payment verification unavailable; retry shortly');
+    const result: unknown = await response.json();
+    if (!matchesCheckout(result, checkout)) return { verified: false, subscriptionActivated: false };
+    if (config.mode === 'test') return { verified: true, subscriptionActivated: false, sandbox: true };
+    const { data: completed, error } = await admin.rpc('finalize_lifetime_checkout', {
+      p_reference: reference, p_amount_kobo: checkout.amount_kobo, p_provider_response: withoutCardToken(result),
+    });
+    if (error) throw new Error('Payment confirmed; lifetime update pending. Retry verification, do not pay again.');
+    const { data: purchase } = await admin.from('lifetime_purchases').select('status').eq('id', completed.purchase_id).single();
+    return { verified: true, subscriptionActivated: purchase?.status === 'active' };
+  }
   const { data, error } = await admin.from('subscription_checkouts').select('*').eq('reference', reference).maybeSingle();
   if (error) throw new Error('Checkout lookup unavailable');
   if (!data) throw new Error('Checkout not found');
