@@ -27,7 +27,7 @@ DO $$
 DECLARE t record; matched uuid; matches integer;
 BEGIN
   FOR t IN SELECT * FROM (VALUES
-    (300,2,10000000::bigint,1000000::bigint,'Mini'),
+    (300,2,10000000::bigint,1000000::bigint,'Small'),
     (500,2,20000000::bigint,4000000::bigint,'Starter'),
     (1500,3,35000000::bigint,4000000::bigint,'Standard'),
     (3000,5,45000000::bigint,6000000::bigint,'Growth'),
@@ -35,13 +35,15 @@ BEGIN
   ) AS x(product_limit,cashier_limit,price_kobo,care_fee_kobo,plan_name) LOOP
     SELECT count(*) INTO matches
     FROM public.subscription_plans
-    WHERE name=t.plan_name AND max_products=t.product_limit AND max_cashiers >= t.cashier_limit
+    WHERE (name=t.plan_name OR (t.product_limit=300 AND name='Mini'))
+      AND max_products=t.product_limit AND max_cashiers >= t.cashier_limit
       AND currency='NGN' AND is_active=true;
     IF matches <> 1 THEN
       RAISE EXCEPTION 'Lifetime tier % requires one matching active plan, found %',t.product_limit,matches;
     END IF;
     SELECT id INTO matched FROM public.subscription_plans
-    WHERE name=t.plan_name AND max_products=t.product_limit AND max_cashiers >= t.cashier_limit
+    WHERE (name=t.plan_name OR (t.product_limit=300 AND name='Mini'))
+      AND max_products=t.product_limit AND max_cashiers >= t.cashier_limit
       AND currency='NGN' AND is_active=true;
     INSERT INTO public.lifetime_offer_tiers(product_limit,cashier_limit,price_kobo,care_fee_kobo,ai_monthly_cap,plan_id)
     VALUES(t.product_limit,t.cashier_limit,t.price_kobo,t.care_fee_kobo,
@@ -130,8 +132,41 @@ CREATE TABLE public.lifetime_payment_checkouts (
 CREATE UNIQUE INDEX lifetime_one_pending_checkout ON public.lifetime_payment_checkouts(instalment_id) WHERE status='pending';
 CREATE UNIQUE INDEX lifetime_one_pending_upgrade_checkout ON public.lifetime_payment_checkouts(upgrade_id) WHERE status='pending';
 
+-- Serialize ordinary checkouts with lifetime reservations on the same shop.
+-- This leaves existing recurring checkout behavior unchanged for shops with no
+-- lifetime purchase.
+CREATE FUNCTION track_private.prevent_overlapping_lifetime_checkout() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=NEW.organization_id FOR UPDATE;
+  IF EXISTS(SELECT 1 FROM public.lifetime_purchases
+    WHERE organization_id=NEW.organization_id AND status IN ('pending','active')) THEN
+    RAISE EXCEPTION 'Resolve the lifetime offer before starting a recurring checkout';
+  END IF;
+  RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION track_private.prevent_overlapping_lifetime_checkout() FROM PUBLIC;
+CREATE TRIGGER prevent_overlapping_lifetime_checkout BEFORE INSERT ON public.subscription_checkouts
+  FOR EACH ROW EXECUTE FUNCTION track_private.prevent_overlapping_lifetime_checkout();
+
 ALTER TABLE public.subscriptions ALTER COLUMN expires_at DROP NOT NULL;
-ALTER TABLE public.subscriptions DROP CONSTRAINT subscriptions_billing_cycle_check;
+-- Older production databases did not receive the named cycle constraint.
+-- Refuse an unexpected alternative CHECK rather than silently leaving it in
+-- place to reject lifetime subscriptions later.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint c
+    WHERE c.conrelid='public.subscriptions'::regclass AND c.contype='c'
+      AND c.conname<>'subscriptions_billing_cycle_check'
+      AND pg_get_constraintdef(c.oid) ~* 'billing_cycle'
+  ) THEN RAISE EXCEPTION 'Inspect existing subscriptions billing_cycle constraints before lifetime migration'; END IF;
+  IF EXISTS (SELECT 1 FROM public.subscriptions WHERE billing_cycle IS NULL) THEN
+    RAISE EXCEPTION 'Existing subscriptions have a NULL billing cycle';
+  END IF;
+END $$;
+ALTER TABLE public.subscriptions DROP CONSTRAINT IF EXISTS subscriptions_billing_cycle_check;
+ALTER TABLE public.subscriptions ALTER COLUMN billing_cycle SET NOT NULL;
 ALTER TABLE public.subscriptions ADD CONSTRAINT subscriptions_billing_cycle_check
   CHECK (billing_cycle IN ('monthly','quarterly','biannual','yearly','lifetime'));
 ALTER TABLE public.subscriptions ADD CONSTRAINT lifetime_subscription_expiry_check
@@ -143,7 +178,7 @@ CREATE OR REPLACE FUNCTION track_private.activate_intro() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
 DECLARE org public.organizations; start_time timestamptz;
 BEGIN
-  IF auth.uid() IS NOT NULL AND COALESCE(auth.jwt()->>'role', '') <> 'service_role' THEN
+  IF COALESCE(auth.jwt()->>'role', '') <> 'service_role' AND session_user <> 'postgres' THEN
     RAISE EXCEPTION 'Subscription activation requires server-confirmed payment';
   END IF;
   SELECT * INTO org FROM public.organizations WHERE id=NEW.organization_id FOR UPDATE;
@@ -215,7 +250,9 @@ BEGIN
   -- The existing offline verification client treats a missing valid_until as
   -- an expired trial after trial end. PostgreSQL infinity signals no expiry
   -- without changing the offline client or storing an expiry date on the row.
-  IF sub.billing_cycle='lifetime' AND sub.status='active' THEN valid_until:='infinity'::timestamptz; END IF;
+  IF active AND sub.billing_cycle='lifetime' AND sub.status='active'
+    AND sub.starts_at<=statement_timestamp() AND org.subscription_status<>'suspended'
+    THEN valid_until:='infinity'::timestamptz; END IF;
   RETURN jsonb_build_object('organization_id',org.id,'active',active,'server_time',statement_timestamp(),
     'trial_ends_at',org.trial_ends_at,'subscription_period_start',org.subscription_period_start,
     'valid_until',valid_until,'plan_id',sub.plan_id,'billing_cycle',sub.billing_cycle,
@@ -240,7 +277,12 @@ BEGIN
   actor:=auth.uid();
   INSERT INTO public.audit_logs(organization_id,user_id,action,resource_type,resource_id,old_values,new_values)
   VALUES(org_id,actor,TG_OP,'lifetime_offer',
-    COALESCE((to_jsonb(NEW)->>'id')::uuid,(to_jsonb(OLD)->>'id')::uuid),
+    CASE WHEN TG_TABLE_NAME='lifetime_payment_checkouts' THEN
+      COALESCE((SELECT i.purchase_id FROM public.lifetime_instalments i
+          WHERE i.id=COALESCE((to_jsonb(NEW)->>'instalment_id')::uuid,(to_jsonb(OLD)->>'instalment_id')::uuid)),
+        (SELECT u.purchase_id FROM public.lifetime_upgrade_orders u
+          WHERE u.id=COALESCE((to_jsonb(NEW)->>'upgrade_id')::uuid,(to_jsonb(OLD)->>'upgrade_id')::uuid)))
+    ELSE COALESCE((to_jsonb(NEW)->>'id')::uuid,(to_jsonb(OLD)->>'id')::uuid) END,
     CASE WHEN TG_OP='INSERT' THEN NULL ELSE to_jsonb(OLD) END,
     CASE WHEN TG_OP='DELETE' THEN NULL ELSE to_jsonb(NEW) END);
   RETURN COALESCE(NEW,OLD);
@@ -289,6 +331,7 @@ BEGIN
   IF EXISTS(SELECT 1 FROM public.organizations o JOIN public.subscription_plans sp
     ON sp.id=o.subscription_plan_id WHERE o.id=p_organization_id AND lower(sp.name)='enterprise')
     THEN RAISE EXCEPTION 'Enterprise is not eligible for self-serve lifetime offers'; END IF;
+  PERFORM 1 FROM public.organizations WHERE id=p_organization_id FOR UPDATE;
   IF EXISTS(SELECT 1 FROM public.subscription_checkouts WHERE organization_id=p_organization_id
     AND status='pending' AND mode='live') THEN
     RAISE EXCEPTION 'Resolve existing subscription checkout before reserving lifetime'; END IF;
@@ -385,7 +428,11 @@ GRANT EXECUTE ON FUNCTION public.create_lifetime_upgrade(uuid,uuid,integer,text)
 CREATE FUNCTION public.reserve_lifetime_upgrade_checkout(p_upgrade_id uuid,p_reference text,p_mode text,p_zainbox text)
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
 DECLARE upgrade public.lifetime_upgrade_orders;
+  purchase public.lifetime_purchases;
 BEGIN
+  SELECT * INTO upgrade FROM public.lifetime_upgrade_orders WHERE id=p_upgrade_id;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Upgrade not found'; END IF;
+  SELECT * INTO purchase FROM public.lifetime_purchases WHERE id=upgrade.purchase_id FOR UPDATE;
   SELECT * INTO upgrade FROM public.lifetime_upgrade_orders WHERE id=p_upgrade_id FOR UPDATE;
   IF NOT FOUND OR upgrade.status<>'pending' THEN RAISE EXCEPTION 'Upgrade not pending'; END IF;
   INSERT INTO public.lifetime_payment_checkouts(reference,upgrade_id,amount_kobo,mode,zainbox_code)
@@ -402,6 +449,7 @@ BEGIN
   SELECT * INTO purchase FROM public.lifetime_purchases WHERE id=p_purchase_id FOR UPDATE;
   IF purchase.status<>'pending' OR EXISTS(SELECT 1 FROM public.lifetime_instalments
     WHERE purchase_id=p_purchase_id AND paid_at IS NULL) THEN RETURN; END IF;
+  PERFORM 1 FROM public.organizations WHERE id=purchase.organization_id FOR UPDATE;
   UPDATE public.subscriptions SET status='expired' WHERE organization_id=purchase.organization_id AND status IN ('active','trial');
   INSERT INTO public.subscriptions(organization_id,plan_id,status,starts_at,expires_at,created_by,billing_cycle)
   VALUES(purchase.organization_id,purchase.plan_id,'active',started,NULL,purchase.accepted_by,'lifetime')
@@ -420,19 +468,27 @@ DECLARE checkout public.lifetime_payment_checkouts; instalment public.lifetime_i
   purchase public.lifetime_purchases; upgrade_order public.lifetime_upgrade_orders;
   payment_uuid uuid; paid timestamptz:=statement_timestamp();
 BEGIN
-  SELECT * INTO checkout FROM public.lifetime_payment_checkouts WHERE reference=p_reference FOR UPDATE;
+  -- Read identifiers first, then lock purchase -> instalment/upgrade -> checkout
+  -- consistently with reservation and manual payment paths.
+  SELECT * INTO checkout FROM public.lifetime_payment_checkouts WHERE reference=p_reference;
   IF NOT FOUND THEN RAISE EXCEPTION 'Checkout not found'; END IF;
-  IF checkout.amount_kobo<>p_amount_kobo OR checkout.mode<>'live' THEN RAISE EXCEPTION 'Payment mismatch'; END IF;
-  IF checkout.status='paid' THEN RETURN jsonb_build_object('already_processed',true); END IF;
   IF checkout.upgrade_id IS NOT NULL THEN
-    SELECT * INTO upgrade_order FROM public.lifetime_upgrade_orders WHERE id=checkout.upgrade_id FOR UPDATE;
+    SELECT * INTO upgrade_order FROM public.lifetime_upgrade_orders WHERE id=checkout.upgrade_id;
     SELECT * INTO purchase FROM public.lifetime_purchases WHERE id=upgrade_order.purchase_id FOR UPDATE;
+    SELECT * INTO upgrade_order FROM public.lifetime_upgrade_orders WHERE id=checkout.upgrade_id FOR UPDATE;
+    SELECT * INTO checkout FROM public.lifetime_payment_checkouts WHERE reference=p_reference FOR UPDATE;
+    IF checkout.upgrade_id IS DISTINCT FROM upgrade_order.id OR checkout.amount_kobo<>p_amount_kobo
+      OR checkout.mode<>'live' THEN RAISE EXCEPTION 'Payment mismatch'; END IF;
+    IF checkout.status='paid' THEN RETURN jsonb_build_object('already_processed',true,'purchase_id',purchase.id); END IF;
     IF upgrade_order.status<>'pending' OR purchase.status<>'active' THEN RAISE EXCEPTION 'Upgrade no longer payable'; END IF;
     INSERT INTO public.payment_transactions(organization_id,amount,currency,status,payment_method,reference,
       provider_reference,provider,plan_id,initiated_by,metadata,provider_response)
     VALUES(purchase.organization_id,p_amount_kobo/100.0,'NGN','success','zainpay',p_reference,p_reference,
       'zainpay',upgrade_order.target_plan_id,upgrade_order.accepted_by,
       jsonb_build_object('lifetime_upgrade_id',upgrade_order.id),p_provider_response) RETURNING id INTO payment_uuid;
+    INSERT INTO public.invoices(organization_id,subscription_id,payment_transaction_id,invoice_number,amount,currency,status,paid_at)
+    VALUES(purchase.organization_id,purchase.subscription_id,payment_uuid,'INV-'||p_reference,
+      p_amount_kobo/100.0,'NGN','paid',paid);
     UPDATE public.lifetime_upgrade_orders SET status='paid',paid_at=paid WHERE id=upgrade_order.id;
     UPDATE public.lifetime_purchases SET plan_id=upgrade_order.target_plan_id,
       tier_product_limit=upgrade_order.target_product_limit,care_fee_kobo=upgrade_order.new_care_fee_kobo
@@ -442,14 +498,21 @@ BEGIN
     UPDATE public.lifetime_payment_checkouts SET status='paid',paid_at=paid WHERE reference=p_reference;
     RETURN jsonb_build_object('already_processed',false,'purchase_id',purchase.id,'payment_id',payment_uuid);
   END IF;
-  SELECT * INTO instalment FROM public.lifetime_instalments WHERE id=checkout.instalment_id FOR UPDATE;
+  SELECT * INTO instalment FROM public.lifetime_instalments WHERE id=checkout.instalment_id;
   SELECT * INTO purchase FROM public.lifetime_purchases WHERE id=instalment.purchase_id FOR UPDATE;
+  SELECT * INTO instalment FROM public.lifetime_instalments WHERE id=checkout.instalment_id FOR UPDATE;
+  SELECT * INTO checkout FROM public.lifetime_payment_checkouts WHERE reference=p_reference FOR UPDATE;
+  IF checkout.instalment_id IS DISTINCT FROM instalment.id OR checkout.amount_kobo<>p_amount_kobo
+    OR checkout.mode<>'live' THEN RAISE EXCEPTION 'Payment mismatch'; END IF;
+  IF checkout.status='paid' THEN RETURN jsonb_build_object('already_processed',true,'purchase_id',purchase.id); END IF;
   IF purchase.status<>'pending' OR instalment.paid_at IS NOT NULL THEN RAISE EXCEPTION 'Instalment no longer payable'; END IF;
   INSERT INTO public.payment_transactions(organization_id,amount,currency,status,payment_method,reference,
     provider_reference,provider,plan_id,initiated_by,metadata,provider_response)
   VALUES(purchase.organization_id,p_amount_kobo/100.0,'NGN','success','zainpay',p_reference,p_reference,
     'zainpay',purchase.plan_id,purchase.accepted_by,jsonb_build_object('lifetime_purchase_id',purchase.id,
     'instalment',instalment.sequence),p_provider_response) RETURNING id INTO payment_uuid;
+  INSERT INTO public.invoices(organization_id,payment_transaction_id,invoice_number,amount,currency,status,paid_at)
+  VALUES(purchase.organization_id,payment_uuid,'INV-'||p_reference,p_amount_kobo/100.0,'NGN','paid',paid);
   UPDATE public.lifetime_instalments SET paid_at=paid,payment_reference=p_reference,payment_method='zainpay'
     WHERE id=instalment.id;
   UPDATE public.lifetime_payment_checkouts SET status='paid',paid_at=paid WHERE reference=p_reference;
@@ -461,14 +524,15 @@ GRANT EXECUTE ON FUNCTION public.finalize_lifetime_checkout(text,bigint,jsonb) T
 
 CREATE FUNCTION public.record_lifetime_bank_transfer(p_instalment_id uuid,p_actor uuid,p_reference text,p_amount_kobo bigint)
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
-DECLARE instalment public.lifetime_instalments; purchase public.lifetime_purchases;
+DECLARE instalment public.lifetime_instalments; purchase public.lifetime_purchases; payment_uuid uuid;
 BEGIN
   IF NOT EXISTS(SELECT 1 FROM public.users WHERE id=p_actor AND role='platform_owner' AND status='active')
     THEN RAISE EXCEPTION 'Platform owner required'; END IF;
   IF nullif(btrim(p_reference),'') IS NULL THEN RAISE EXCEPTION 'Bank reference required'; END IF;
-  SELECT * INTO instalment FROM public.lifetime_instalments WHERE id=p_instalment_id FOR UPDATE;
+  SELECT * INTO instalment FROM public.lifetime_instalments WHERE id=p_instalment_id;
   IF NOT FOUND THEN RAISE EXCEPTION 'Instalment not found'; END IF;
   SELECT * INTO purchase FROM public.lifetime_purchases WHERE id=instalment.purchase_id FOR UPDATE;
+  SELECT * INTO instalment FROM public.lifetime_instalments WHERE id=p_instalment_id FOR UPDATE;
   IF instalment.paid_at IS NOT NULL OR purchase.status<>'pending' OR instalment.amount_kobo<>p_amount_kobo
     THEN RAISE EXCEPTION 'Instalment cannot be recorded'; END IF;
   IF EXISTS(SELECT 1 FROM public.lifetime_payment_checkouts WHERE instalment_id=p_instalment_id
@@ -477,7 +541,10 @@ BEGIN
   INSERT INTO public.payment_transactions(organization_id,amount,currency,status,payment_method,reference,
     provider_reference,provider,plan_id,initiated_by,metadata)
   VALUES(purchase.organization_id,p_amount_kobo/100.0,'NGN','success','bank_transfer',p_reference,p_reference,
-    'manual',purchase.plan_id,p_actor,jsonb_build_object('lifetime_purchase_id',purchase.id,'instalment',instalment.sequence));
+    'manual',purchase.plan_id,p_actor,jsonb_build_object('lifetime_purchase_id',purchase.id,'instalment',instalment.sequence))
+  RETURNING id INTO payment_uuid;
+  INSERT INTO public.invoices(organization_id,payment_transaction_id,invoice_number,amount,currency,status,paid_at)
+  VALUES(purchase.organization_id,payment_uuid,'INV-'||p_reference,p_amount_kobo/100.0,'NGN','paid',statement_timestamp());
   UPDATE public.lifetime_instalments SET paid_at=statement_timestamp(),payment_reference=p_reference,
     payment_method='bank_transfer',recorded_by=p_actor WHERE id=p_instalment_id;
   PERFORM track_private.activate_paid_lifetime(purchase.id);
@@ -497,8 +564,14 @@ BEGIN
   SELECT * INTO purchase FROM public.lifetime_purchases WHERE id=p_purchase_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'Purchase not found'; END IF;
   IF p_action='lapse' AND purchase.status='pending' THEN
+    IF EXISTS(SELECT 1 FROM public.lifetime_instalments i JOIN public.lifetime_payment_checkouts c
+      ON c.instalment_id=i.id WHERE i.purchase_id=p_purchase_id AND c.status='pending' AND c.mode='live')
+      THEN RAISE EXCEPTION 'Verify pending Zainpay checkout before changing purchase status'; END IF;
     UPDATE public.lifetime_purchases SET status='lapsed' WHERE id=p_purchase_id;
   ELSIF p_action='cancel' AND purchase.status='pending' THEN
+    IF EXISTS(SELECT 1 FROM public.lifetime_instalments i JOIN public.lifetime_payment_checkouts c
+      ON c.instalment_id=i.id WHERE i.purchase_id=p_purchase_id AND c.status='pending' AND c.mode='live')
+      THEN RAISE EXCEPTION 'Verify pending Zainpay checkout before changing purchase status'; END IF;
     UPDATE public.lifetime_purchases SET status='cancelled' WHERE id=p_purchase_id;
   ELSIF p_action='restore' AND purchase.status='lapsed' THEN
     IF (SELECT count(*) FROM public.lifetime_purchases WHERE status IN ('pending','active'))>=cfg.slot_cap
