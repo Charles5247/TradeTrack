@@ -13,8 +13,53 @@ async function owner(request: NextRequest) {
     ? { db, userId: user.id, organizationId: profile.organization_id } : null;
 }
 
+async function announcement(request: NextRequest) {
+  const token = request.headers.get('authorization')?.match(/^Bearer (.+)$/)?.[1];
+  if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const db = paymentAdmin();
+  const { data: { user }, error } = await db.auth.getUser(token);
+  if (error || !user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const { data: profile, error: profileError } = await db.from('users')
+    .select('organization_id,role,status').eq('id', user.id).single();
+  if (profileError || !profile?.organization_id || profile.status !== 'active'
+    || !['business_owner', 'admin', 'cashier'].includes(profile.role))
+    return NextResponse.json({ error: 'Merchant account required' }, { status: 403 });
+
+  const organizationId = profile.organization_id;
+  const [{ data: merchant, error: merchantError }, { data: settings, error: settingsError },
+    { data: tiers, error: tierError }, { data: privateOffer, error: privateError },
+    { data: purchase, error: purchaseError }, { count, error: productError },
+    { count: used, error: usedError }, { data: organization, error: organizationError }] = await Promise.all([
+    db.from('merchants').select('state,custom_pricing').eq('organization_id', organizationId).order('created_at', { ascending: false }).limit(1).maybeSingle(),
+    db.from('lifetime_offer_settings').select('closes_at,slot_cap').eq('id', true).single(),
+    db.from('lifetime_offer_tiers').select('product_limit,cashier_limit,price_kobo,care_fee_kobo,ai_monthly_cap').order('product_limit'),
+    db.from('private_subscription_offers').select('organization_id').eq('organization_id', organizationId).eq('is_active', true).maybeSingle(),
+    db.from('lifetime_purchases').select('id').eq('organization_id', organizationId).in('status', ['pending','active']).limit(1).maybeSingle(),
+    db.from('products').select('id', { count: 'exact', head: true }).eq('organization_id', organizationId),
+    db.from('lifetime_purchases').select('id', { count: 'exact', head: true }).in('status', ['pending','active']),
+    db.from('organizations').select('subscription_plan_id').eq('id', organizationId).single(),
+  ]);
+  if ([merchantError, settingsError, tierError, privateError, purchaseError, productError, usedError, organizationError].some(Boolean))
+    return NextResponse.json({ error: 'Offer information is temporarily unavailable' }, { status: 503 });
+  const state = normalizeOfferState(merchant?.state);
+  if (!state || merchant?.custom_pricing || privateOffer || purchase || !settings
+    || new Date(settings.closes_at).getTime() <= Date.now() || (used ?? 0) >= settings.slot_cap
+    || (count ?? 0) < 101 || (count ?? 0) > Math.max(0, ...(tiers ?? []).map(tier => tier.product_limit)))
+    return NextResponse.json({ available: false });
+  if (organization?.subscription_plan_id) {
+    const { data: plan, error: planError } = await db.from('subscription_plans')
+      .select('name').eq('id', organization.subscription_plan_id).maybeSingle();
+    if (planError) return NextResponse.json({ error: 'Offer information is temporarily unavailable' }, { status: 503 });
+    if (plan?.name?.toLowerCase() === 'enterprise') return NextResponse.json({ available: false });
+  }
+  return NextResponse.json({ available: true, state, productCount: count,
+    closesAt: settings.closes_at, termsVersion: LIFETIME_TERMS_VERSION,
+    instalments: state === 'kano' ? 2 : 4, tiers });
+}
+
 export async function GET(request: NextRequest) {
   if (!lifetimeOfferEnabled()) return NextResponse.json({ available: false });
+  if (request.nextUrl.searchParams.get('announcement') === '1') return announcement(request);
   const context = await owner(request);
   if (!context) return NextResponse.json({ error: 'Business owner required' }, { status: 403 });
   const { db, organizationId } = context;
