@@ -7,7 +7,7 @@ const org = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 const owner = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 const platform = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
 
-async function fixture() {
+async function fixture(withNamedCycleConstraint = false) {
   const db = new PGlite();
   await db.exec(`
     CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;
@@ -34,10 +34,13 @@ async function fixture() {
     CREATE TABLE public.subscription_checkouts(reference text,organization_id uuid,status text,mode text);
     CREATE TABLE public.subscriptions(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),organization_id uuid,plan_id uuid,
       status text,starts_at timestamptz,expires_at timestamptz NOT NULL,created_by uuid,created_at timestamptz DEFAULT now(),
-      billing_cycle text DEFAULT 'monthly',CONSTRAINT subscriptions_billing_cycle_check CHECK (billing_cycle IN ('monthly','quarterly','biannual','yearly')));
+      billing_cycle text DEFAULT 'monthly');
     CREATE TABLE public.payment_transactions(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),organization_id uuid,
       amount numeric,currency text,status text,payment_method text,reference text UNIQUE,provider_reference text,
       provider text,plan_id uuid,initiated_by uuid,metadata jsonb,provider_response jsonb);
+    CREATE TABLE public.invoices(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),organization_id uuid,
+      subscription_id uuid,payment_transaction_id uuid,invoice_number text UNIQUE,amount numeric,
+      currency text,status text,paid_at timestamptz);
     CREATE TABLE public.audit_logs(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),organization_id uuid,user_id uuid,
       action text,resource_type text,resource_id uuid,old_values jsonb,new_values jsonb,reason text);
     INSERT INTO public.organizations(id,trial_started_at,trial_ends_at) VALUES
@@ -51,9 +54,33 @@ async function fixture() {
       ('Growth',3000,5,'NGN',true),('Business',5000,10,'NGN',true);
     INSERT INTO public.products(organization_id) SELECT '${org}'::uuid FROM generate_series(1,101);
   `);
+  if (withNamedCycleConstraint) await db.exec(`ALTER TABLE subscriptions ADD CONSTRAINT subscriptions_billing_cycle_check
+    CHECK (billing_cycle IN ('monthly','quarterly','biannual','yearly'))`);
   await db.exec(migration);
   return db;
 }
+
+it('accepts both existing and absent named billing-cycle constraints', async () => {
+  const db = await fixture(true);
+  try {
+    const { rows } = await db.query<{ constraint_definition: string }>(
+      `SELECT pg_get_constraintdef(oid) AS constraint_definition FROM pg_constraint
+       WHERE conrelid='public.subscriptions'::regclass AND conname='subscriptions_billing_cycle_check'`);
+    expect(rows[0].constraint_definition).toContain('lifetime');
+  } finally { await db.close(); }
+}, 30000);
+
+it('keeps normal checkout available without an offer and blocks overlap after reservation', async () => {
+  const db = await fixture();
+  try {
+    await db.exec(`INSERT INTO subscription_checkouts(reference,organization_id,status,mode)
+      VALUES('normal-before','${org}','paid','live')`);
+    await db.query(`SELECT public.create_lifetime_purchase($1,$2,300,1,'2026-12-16')`,[org,owner]);
+    await expect(db.exec(`INSERT INTO subscription_checkouts(reference,organization_id,status,mode)
+      VALUES('normal-after','${org}','pending','live')`))
+      .rejects.toThrow('Resolve the lifetime offer');
+  } finally { await db.close(); }
+}, 30000);
 
 it('seeds one guarded price and AI cap per tier', async () => {
   const db = await fixture();
@@ -121,6 +148,9 @@ it('finalizes each verified instalment once and activates lifetime only after th
     const subscriptions = await db.query<{ expires_at: string | null; billing_cycle: string }>(
       `SELECT expires_at,billing_cycle FROM subscriptions WHERE organization_id=$1`,[org]);
     expect(subscriptions.rows).toEqual([{ expires_at: null, billing_cycle: 'lifetime' }]);
+    const invoices = await db.query<{ invoice_number: string }>(
+      `SELECT invoice_number FROM invoices WHERE organization_id=$1 ORDER BY invoice_number`,[org]);
+    expect(invoices.rows).toHaveLength(2);
   } finally { await db.close(); }
 }, 30000);
 
@@ -139,6 +169,9 @@ it('restricts manual bank recording to platform owner and prevents duplicate ref
       .rejects.toThrow('Instalment cannot be recorded');
     const result = await db.query<{ status: string }>('SELECT status FROM lifetime_purchases WHERE id=$1',[id]);
     expect(result.rows[0].status).toBe('active');
+    const invoice = await db.query<{ invoice_number: string }>(
+      `SELECT invoice_number FROM invoices WHERE organization_id=$1`,[org]);
+    expect(invoice.rows).toEqual([{ invoice_number: 'INV-bank-123' }]);
   } finally { await db.close(); }
 }, 30000);
 
@@ -200,6 +233,10 @@ it('prevents manual bank recording while a live Zainpay checkout can still settl
     await db.query(`SELECT public.reserve_lifetime_checkout($1,'TT-00000000-0000-0000-0000-000000000013','live','box')`,[id]);
     await expect(db.query(`SELECT public.record_lifetime_bank_transfer($1,$2,'bank-456',10000000)`,
       [instalment.rows[0].id,platform])).rejects.toThrow('Verify pending Zainpay checkout');
+    await expect(db.query(`SELECT public.admin_lifetime_purchase_status($1,$2,'cancel','Customer request')`,
+      [id,platform])).rejects.toThrow('Verify pending Zainpay checkout');
+    const { rows } = await db.query<{ status: string }>('SELECT status FROM lifetime_purchases WHERE id=$1',[id]);
+    expect(rows[0].status).toBe('pending');
   } finally { await db.close(); }
 }, 30000);
 
