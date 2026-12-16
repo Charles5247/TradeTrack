@@ -9,7 +9,7 @@ import { Card, CardContent } from '@/components/ui/card';
 
 interface Tier { product_limit: number; cashier_limit: number; price_kobo: number; care_fee_kobo: number; ai_monthly_cap: number }
 interface Instalment { id: string; sequence: number; amount_kobo: number; due_at: string; paid_at: string | null; payment_method: string | null }
-interface Offer { available: boolean; needsState?: boolean; state?: string; productCount?: number;
+interface Offer { available: boolean; needsState?: boolean; belowMinimum?: boolean; state?: string; productCount?: number;
   termsVersion?: string; instalmentOptions?: number[]; tiers?: Tier[];
   purchase?: { id: string; status: string; tier_product_limit: number; care_status: string; care_due_at: string | null };
   instalments?: Instalment[]; upgrade?: { id: string; target_product_limit: number; amount_kobo: number; status: string } | null }
@@ -59,7 +59,7 @@ export function LifetimeOfferPanel() {
     finally { setBusy(false); }
   }
   if (loading || !offer) return null;
-  if (!offer.available && !offer.needsState && !offer.purchase) return null;
+  if (!offer.available && !offer.needsState && !offer.belowMinimum && !offer.purchase) return null;
   const selected = offer.tiers?.find(item => item.product_limit === tier);
   return <Card className="border-primary/40"><CardContent className="space-y-4 py-5">
     <div><h2 className="text-xl font-semibold">Lifetime Founding Offer</h2><p className="text-sm text-muted-foreground">Limited slots</p></div>
@@ -67,6 +67,7 @@ export function LifetimeOfferPanel() {
       <select aria-label="Business state" className="rounded border bg-background p-2" value={state} onChange={event => setState(event.target.value)}>
         <option value="">Choose state</option>{NIGERIAN_STATES.map(name => <option key={name} value={name}>{name}</option>)}
       </select><Button disabled={busy || !state} onClick={() => void post('/api/subscriptions/lifetime/state', { state })}>Save business state</Button></div>}
+    {offer.belowMinimum && <p>Your shop has {offer.productCount ?? 0} product types. This offer starts at 101 product types; your current plan stays available.</p>}
     {offer.available && <>
       <p>Available in {offer.state}. Your shop has {offer.productCount} product types. Choose a tier; your current tier is marked.</p>
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{offer.tiers?.map(item => <button key={item.product_limit} type="button"

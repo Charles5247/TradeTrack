@@ -104,6 +104,10 @@ export async function GET(request: NextRequest) {
   const { data: currentPlan } = organization?.subscription_plan_id
     ? await db.from('subscription_plans').select('name').eq('id', organization.subscription_plan_id).maybeSingle()
     : { data: null };
+  if (state && (count ?? 0) < 101 && !privateOffer && !merchant.custom_pricing && !customDeal
+    && currentPlan?.name?.toLowerCase() !== 'enterprise' && settings
+    && new Date(settings.closes_at).getTime() > Date.now() && (used ?? 0) < settings.slot_cap)
+    return NextResponse.json({ available: false, belowMinimum: true, productCount: count, state });
   if (!state || ((privateOffer || merchant.custom_pricing) && !customDeal) || currentPlan?.name?.toLowerCase() === 'enterprise'
     || !settings || new Date(settings.closes_at).getTime() <= Date.now()
     || (used ?? 0) >= settings.slot_cap || (count ?? 0) < 101) return NextResponse.json({ available: false });
