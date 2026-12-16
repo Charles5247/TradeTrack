@@ -1,0 +1,24 @@
+# Lifetime Founding Offer rollout
+
+This offer is developed on `lifetime-founding-offer` and is disabled unless the server has `LIFETIME_OFFER_ENABLED=true`. The closing instant and global slot cap live in `public.lifetime_offer_settings`; the five tier prices, product limits, cashier limits, yearly care fees, and proposed AI caps live in `public.lifetime_offer_tiers`. Prices are stored in kobo. The close is midnight Lagos time after 11 January 2027, so 11 January is included.
+
+## Migration
+
+Apply `supabase/migrations/20261216120000_lifetime_founding_offer.sql` through the repository migration workflow on a disposable project first. It assumes the existing merchant state, subscription plans, private offers, Zainpay checkout tables, notification outbox and audit trail are present. The migration fails if it cannot match exactly one active NGN monthly plan for each tier. It adds the lifetime billing cycle, nullable lifetime subscription expiry, purchase/payment/upgrade records, service-only RPCs, RLS, and care reminders. It does not change any merchant's current plan or charge anyone.
+
+The migration has only been exercised against a PGlite fixture. Before production, compare target plan IDs, current constraints and function definitions with the actual schema. Confirm the target project ref matches Production `NEXT_PUBLIC_SUPABASE_URL`. Do not replay already applied migration history or assume a local fixture proves remote compatibility.
+
+## Enablement
+
+Keep `LIFETIME_OFFER_ENABLED` unset or `false` in every environment until the migration, checkout callbacks, offline verification, care reminders, and AI entitlement have been validated in an authorised disposable environment. Enable it only on the server after that validation. Existing Zainpay configuration and `CRON_SECRET` are reused; the notification cron generates and sends care reminders. Turning the offer flag off after an active lifetime purchase does not undo that purchase. Keep the flag on while any instalment purchase is pending so the ordinary checkout guard remains in effect.
+
+Care reminders and `care_status` do not limit merchant access. The user requested a separate enforcement flag before unpaid care can restrict features; no such restriction is implemented or enabled.
+
+## Remaining launch work
+
+- The tier table records AI ceilings of 0, 0, 100, 200 and 400 monthly requests. The effective lower-of-tier-and-monthly-plan entitlement, usage count, reset, bulk parsing count and clear cap error need integration with the AI entitlement path. This crosses the requested billing-only scope. The offer must remain disabled until that is done.
+- Care fee payment collection and `paid` status recording require an explicit payment product and reconciliation design. Current code tracks due dates and sends reminders but cannot collect or reconcile the second-year fee.
+- Rehearse the migration on the full schema and test a real sandbox Zainpay round trip, including delayed and repeated callbacks. No production database or payment was touched in this branch.
+- Review the exact treatment of already active private offers. The migration marks them `custom_pricing`; a platform owner may set a separate lifetime custom deal, but the existing private subscription price stays unchanged.
+
+The user terms are versioned `2026-12-16`. An upgrade charges the difference between tier prices and updates the care fee only after the verified upgrade payment.

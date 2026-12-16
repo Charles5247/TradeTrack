@@ -18,6 +18,13 @@ export async function GET(request: NextRequest) {
     const { error: legacyError } = await admin.rpc('generate_scheduled_notifications');
     if (legacyError) return NextResponse.json({ error: 'Subscription notices unavailable' }, { status: 503 });
   }
+  if (process.env.LIFETIME_OFFER_ENABLED === 'true') {
+    const { error: careError } = await admin.rpc('generate_lifetime_care_reminders');
+    if (careError) {
+      console.warn('[notifications] lifetime care reminders unavailable', { reason: careError.message });
+      return NextResponse.json({ error: 'Lifetime care reminders unavailable' }, { status: 503 });
+    }
+  }
   const { error: anomalyError } = await admin.rpc('generate_unusual_sale_notifications');
   if (anomalyError) console.warn('[notifications] unusual-sale alerts unavailable', { reason: anomalyError.message });
   const { data: jobs, error } = await admin.from('notification_delivery_outbox').select('id,notification_id,channel,attempts').in('status', ['pending','failed']).lt('attempts', 5).order('created_at').limit(100);

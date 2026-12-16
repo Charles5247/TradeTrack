@@ -12,6 +12,7 @@ export interface Verification {
   trialEndsAt?: string | null;
   serverTime?: string;
   validUntil?: string | null;
+  billingCycle?: string | null;
   businessVerificationStatus?: 'unverified' | 'pending' | 'verified' | 'rejected' | string;
 }
 
@@ -27,7 +28,8 @@ export function introductionDays(state: Verification | undefined, now = Date.now
 export function trialReminderDay(state: Verification | undefined, now = Date.now()): 20 | 27 | 30 | null {
   if (!state?.trialEndsAt || !state.serverTime || state.rollback) return null;
   // A confirmed paid period beyond the trial needs no trial renewal prompt.
-  if (state.active && state.validUntil && Date.parse(state.validUntil) > Date.parse(state.trialEndsAt)) return null;
+  if (state.active && (state.billingCycle === 'lifetime' ||
+      (state.validUntil && Date.parse(state.validUntil) > Date.parse(state.trialEndsAt)))) return null;
   const end = Date.parse(state.trialEndsAt);
   const serverNow = Date.parse(state.serverTime) + Math.max(0, now - state.verifiedAt);
   if (!Number.isFinite(end) || !Number.isFinite(serverNow)) return null;
@@ -52,7 +54,7 @@ export function evaluateVerification(state: Verification | undefined, now: numbe
   const age = Math.max(0, now - state.verifiedAt);
   const estimatedServerNow = state.serverTime ? Date.parse(state.serverTime) + age : Number.NaN;
   const trialEnd = state.trialEndsAt ? Date.parse(state.trialEndsAt) : Number.NaN;
-  if (Number.isFinite(trialEnd) && estimatedServerNow >= trialEnd &&
+  if (state.billingCycle !== 'lifetime' && Number.isFinite(trialEnd) && estimatedServerNow >= trialEnd &&
       (!state.validUntil || Date.parse(state.validUntil) <= trialEnd)) {
     return {
       allowed: false,
@@ -60,7 +62,8 @@ export function evaluateVerification(state: Verification | undefined, now: numbe
       message: 'Your free trial has ended. Your existing data remains available to view and export.',
     };
   }
-  if (state.validUntil && state.serverTime && Date.parse(state.serverTime) + age >= Date.parse(state.validUntil)) {
+  if (state.billingCycle !== 'lifetime' && state.validUntil && state.serverTime &&
+      Date.parse(state.serverTime) + age >= Date.parse(state.validUntil)) {
     return { allowed: false, warning: false, message: 'Your access period has ended. Choose a subscription to keep creating transactions.' };
   }
   return { allowed: age < 30 * DAY, warning: age >= 23 * DAY && age < 30 * DAY,
@@ -99,6 +102,7 @@ export async function verifySubscription(org: string) {
       trialEndsAt: result.trial_ends_at,
       serverTime: result.server_time,
       validUntil: result.valid_until,
+      billingCycle: result.billing_cycle,
       businessVerificationStatus: result.business_verification_status,
     };
     await (await getDB()).put('app_meta', state);
