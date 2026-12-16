@@ -14,6 +14,10 @@ Keep `LIFETIME_OFFER_ENABLED` unset or `false` in every environment until the mi
 
 Care reminders and `care_status` do not limit merchant access. The user requested a separate enforcement flag before unpaid care can restrict features; no such restriction is implemented or enabled.
 
+## In-app announcement
+
+When the server flag is on and the offer is open, an eligible Kano or Kaduna shop sees a dismissible announcement once per signed-in user's browser session. Business owners, managers and cashiers can see it; only the business owner gets the link to review terms and reserve the offer on the billing screen. It does not appear during POS checkout or while offline. Eligibility and prices come from the server's current offer settings and tier table. The announcement omits custom-priced shops, Enterprise, shops with an existing lifetime purchase, and shops outside the 101–5,000 product-type range. It never displays the number of slots used or remaining. The ordinary monthly plans remain available.
+
 ## Remaining launch work
 
 - The tier table records AI ceilings of 0, 0, 100, 200 and 400 monthly requests. The effective lower-of-tier-and-monthly-plan entitlement, usage count, reset, bulk parsing count and clear cap error need integration with the AI entitlement path. This crosses the requested billing-only scope. The offer must remain disabled until that is done.
