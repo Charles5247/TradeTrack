@@ -44,7 +44,7 @@ async function announcement(request: NextRequest) {
   const state = normalizeOfferState(merchant?.state);
   if (!state || merchant?.custom_pricing || privateOffer || purchase || !settings
     || new Date(settings.closes_at).getTime() <= Date.now() || (used ?? 0) >= settings.slot_cap
-    || (count ?? 0) < 101 || (count ?? 0) > Math.max(0, ...(tiers ?? []).map(tier => tier.product_limit)))
+    || (count ?? 0) > Math.max(0, ...(tiers ?? []).map(tier => tier.product_limit)))
     return NextResponse.json({ available: false });
   if (organization?.subscription_plan_id) {
     const { data: plan, error: planError } = await db.from('subscription_plans')
@@ -104,13 +104,9 @@ export async function GET(request: NextRequest) {
   const { data: currentPlan } = organization?.subscription_plan_id
     ? await db.from('subscription_plans').select('name').eq('id', organization.subscription_plan_id).maybeSingle()
     : { data: null };
-  if (state && (count ?? 0) < 101 && !privateOffer && !merchant.custom_pricing && !customDeal
-    && currentPlan?.name?.toLowerCase() !== 'enterprise' && settings
-    && new Date(settings.closes_at).getTime() > Date.now() && (used ?? 0) < settings.slot_cap)
-    return NextResponse.json({ available: false, belowMinimum: true, productCount: count, state });
   if (!state || ((privateOffer || merchant.custom_pricing) && !customDeal) || currentPlan?.name?.toLowerCase() === 'enterprise'
     || !settings || new Date(settings.closes_at).getTime() <= Date.now()
-    || (used ?? 0) >= settings.slot_cap || (count ?? 0) < 101) return NextResponse.json({ available: false });
+    || (used ?? 0) >= settings.slot_cap || (count ?? 0) > Math.max(0, ...(tiers ?? []).map(tier => tier.product_limit))) return NextResponse.json({ available: false });
   const visibleTiers = customDeal
     ? tiers?.filter(item => item.product_limit === customDeal.product_limit)
       .map(item => ({ ...item, price_kobo: customDeal.price_kobo, care_fee_kobo: customDeal.care_fee_kobo }))

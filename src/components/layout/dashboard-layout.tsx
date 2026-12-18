@@ -8,7 +8,7 @@ import { useAuthStore } from '@/store';
 import { ResponsiveTableScope } from '@/components/ui/responsive-table-scope';
 import { NotificationSync } from '@/components/notifications/notification-sync';
 import { AssistantLauncher } from '@/components/ai/assistant-launcher';
-import { LifetimeOfferPoster } from '@/components/subscriptions/lifetime-offer-poster';
+import { MerchantArrival } from '@/components/subscriptions/merchant-arrival';
 
 interface DashboardLayoutProps {
   children: React.ReactNode;
@@ -42,7 +42,7 @@ export function DashboardLayout({ children }: DashboardLayoutProps) {
       <NotificationSync />
       <ResponsiveTableScope>{children}</ResponsiveTableScope>
       <AssistantLauncher />
-      <LifetimeOfferPoster />
+      <MerchantArrival />
     </AppScreen>
   );
 }

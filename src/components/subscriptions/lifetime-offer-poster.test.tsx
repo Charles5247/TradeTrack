@@ -40,7 +40,7 @@ async function mount() {
   return { host, root, cleanup: async () => { await act(async () => root.unmount()); host.remove(); } };
 }
 
-it('shows Kaduna terms to cashier without a checkout action, once per session', async () => {
+it('shows Kaduna terms to cashier without a checkout action on each app load', async () => {
   const first = await mount();
   expect(first.host.textContent).toContain('Smarter shop. Pay small small.');
   expect(first.host.textContent).toContain('4 × ₦25,000');
@@ -48,9 +48,18 @@ it('shows Kaduna terms to cashier without a checkout action, once per session', 
   expect(first.host.querySelector('a[href="/subscriptions"]')).toBeNull();
   await first.cleanup();
   const second = await mount();
-  expect(second.host.querySelector('[role="dialog"]')).toBeNull();
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(second.host.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
   await second.cleanup();
+});
+
+it('offers a lifetime tier even to a shop with one product', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true,
+    json: async () => ({ ...available, productCount: 1 }) }));
+  const view = await mount();
+  expect(view.host.textContent).toContain('0–300');
+  expect(view.host.textContent).toContain('Smallest fit today');
+  await view.cleanup();
 });
 
 it('shows the owner a billing link and hides unavailable offers', async () => {
