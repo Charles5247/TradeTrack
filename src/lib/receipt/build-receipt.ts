@@ -1,5 +1,6 @@
 import type { CartItem } from "@/types";
 import { productVariantLabel } from '@/lib/industries';
+import { displayStockQuantity, displayStockUnit } from '@/lib/inventory/yard-units';
 
 /**
  * A single plain-object model of "what a receipt says", independent of how
@@ -105,9 +106,9 @@ export function buildReceiptData({
     customerName: sale.customer_name,
     customerPhone: sale.customer_phone,
     items: items.map((item) => ({
-      name: productVariantLabel(item.product) + (item.product.stock_unit && item.product.stock_unit !== 'piece' ? ` [${item.product.stock_unit}]` : ''),
-      quantity: item.quantity,
-      unitPrice: item.unit_price,
+      name: productVariantLabel(item.product) + (item.product.stock_unit && item.product.stock_unit !== 'piece' ? ` [${displayStockUnit(item.product.stock_unit)}]` : ''),
+      quantity: displayStockQuantity(item.product.stock_unit, item.quantity),
+      unitPrice: item.product.stock_unit === 'half-yard' ? item.unit_price * 2 : item.unit_price,
       total: item.unit_price * item.quantity * (1 - item.discount / 100),
     })),
     subtotal: sale.subtotal,

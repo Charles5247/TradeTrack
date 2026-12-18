@@ -41,7 +41,6 @@ export function LifetimeOfferPoster() {
       || !user.organization_id || !navigator.onLine || pathname.startsWith('/pos')) return;
     const key = `lifetime-offer-poster:${user.id}:${user.organization_id}`;
     if (attempted.current === key) return;
-    try { if (sessionStorage.getItem(key)) return; } catch { return; }
     attempted.current = key;
     let cancelled = false;
     void (async () => {
@@ -57,7 +56,6 @@ export function LifetimeOfferPoster() {
           || !result.tiers?.length || !result.termsVersion || cancelled) return;
         setOffer(result);
         setOpen(true);
-        sessionStorage.setItem(key, result.termsVersion);
       } catch { /* The announcement never blocks normal app use. */ }
     })();
     return () => { cancelled = true; };
@@ -93,11 +91,11 @@ export function LifetimeOfferPoster() {
               <th className="p-3">Or split in {offer.instalments}</th>
             </tr></thead>
             <tbody>{offer.tiers.map((tier, index) => {
-              const first = index === 0 ? 101 : offer.tiers![index - 1].product_limit + 1;
+              const first = index === 0 ? 0 : offer.tiers![index - 1].product_limit + 1;
               const instalment = Math.floor(tier.price_kobo / offer.instalments!);
               const last = tier.price_kobo - instalment * (offer.instalments! - 1);
               return <tr key={tier.product_limit} className={`border-t border-white/20 ${currentTier?.product_limit === tier.product_limit ? 'bg-[#f5b838]/25' : 'bg-white/5'}`}>
-                <td className="p-3 font-semibold">{first.toLocaleString()}–{tier.product_limit.toLocaleString()}{currentTier?.product_limit === tier.product_limit && <span className="ml-2 text-xs text-[#f8bd42]">Your tier</span>}</td>
+                <td className="p-3 font-semibold">{first.toLocaleString()}–{tier.product_limit.toLocaleString()}{currentTier?.product_limit === tier.product_limit && <span className="ml-2 text-xs text-[#f8bd42]">Smallest fit today</span>}</td>
                 <td className="p-3 font-semibold text-[#f8bd42]">{money(tier.price_kobo)}</td>
                 <td className="p-3">{offer.instalments} × {money(instalment)}{last !== instalment ? ` (last ${money(last)})` : ''}</td>
               </tr>;

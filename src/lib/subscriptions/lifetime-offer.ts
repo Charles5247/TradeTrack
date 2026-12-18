@@ -16,7 +16,7 @@ export function normalizeOfferState(value: string | null | undefined): 'kano' | 
 }
 
 export function selectLifetimeTier(tiers: LifetimeTier[], productCount: number): LifetimeTier | null {
-  if (!Number.isInteger(productCount) || productCount < 101) return null;
+  if (!Number.isInteger(productCount) || productCount < 0) return null;
   return [...tiers].sort((a, b) => a.product_limit - b.product_limit)
     .find(tier => tier.product_limit >= productCount) ?? null;
 }

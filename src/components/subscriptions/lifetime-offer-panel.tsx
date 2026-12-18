@@ -58,7 +58,8 @@ export function LifetimeOfferPanel() {
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Please retry'); }
     finally { setBusy(false); }
   }
-  if (loading || !offer) return null;
+  if (loading) return null;
+  if (!offer) return error ? <p role="alert" className="text-sm text-destructive">Lifetime offer information could not load: {error}</p> : null;
   if (!offer.available && !offer.needsState && !offer.purchase) return null;
   const selected = offer.tiers?.find(item => item.product_limit === tier);
   return <Card className="border-primary/40"><CardContent className="space-y-4 py-5">
@@ -68,12 +69,12 @@ export function LifetimeOfferPanel() {
         <option value="">Choose state</option>{NIGERIAN_STATES.map(name => <option key={name} value={name}>{name}</option>)}
       </select><Button disabled={busy || !state} onClick={() => void post('/api/subscriptions/lifetime/state', { state })}>Save business state</Button></div>}
     {offer.available && <>
-      <p>Available in {offer.state}. Your shop has {offer.productCount} product types. Choose a tier; your current tier is marked.</p>
+      <p>Available in {offer.state}. Your shop has {offer.productCount} product types. You may choose any tier that fits your stock today, including a larger tier for future growth.</p>
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{offer.tiers?.map(item => <button key={item.product_limit} type="button"
         disabled={(offer.productCount ?? 0) > item.product_limit} onClick={() => setTier(item.product_limit)}
         className={`rounded border p-4 text-left disabled:opacity-50 ${tier === item.product_limit ? 'border-primary bg-primary/10' : ''}`}>
         <strong>Up to {item.product_limit.toLocaleString()} product types</strong>
-        {offer.tiers?.find(t => t.product_limit >= (offer.productCount ?? 0))?.product_limit === item.product_limit && <span className="ml-2 text-xs">Your tier</span>}
+        {offer.tiers?.find(t => t.product_limit >= (offer.productCount ?? 0))?.product_limit === item.product_limit && <span className="ml-2 text-xs">Smallest fit today</span>}
         <p>{money(item.price_kobo)} once · {item.cashier_limit} cashiers</p>
         <p className="text-sm">Yearly cloud and support from year two: {money(item.care_fee_kobo)}</p>
         <p className="text-sm">AI: {item.ai_monthly_cap > 0 ? `up to ${item.ai_monthly_cap} requests/month, subject to plan entitlement` : 'not included'}</p>

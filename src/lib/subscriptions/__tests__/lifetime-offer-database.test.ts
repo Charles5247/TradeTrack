@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 
 const migration = readFileSync('supabase/migrations/20261216120000_lifetime_founding_offer.sql', 'utf8');
+const anyCountMigration = readFileSync('supabase/migrations/20261218120000_lifetime_offer_any_current_product_count.sql', 'utf8');
 const org = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 const owner = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 const platform = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
@@ -67,6 +68,18 @@ it('accepts both existing and absent named billing-cycle constraints', async () 
       `SELECT pg_get_constraintdef(oid) AS constraint_definition FROM pg_constraint
        WHERE conrelid='public.subscriptions'::regclass AND conname='subscriptions_billing_cycle_check'`);
     expect(rows[0].constraint_definition).toContain('lifetime');
+  } finally { await db.close(); }
+}, 30000);
+
+it('allows one product to reserve any fitting tier after the forward migration', async () => {
+  const db = await fixture();
+  try {
+    await db.exec(anyCountMigration);
+    await db.exec(`DELETE FROM public.products WHERE organization_id='${org}'`);
+    await db.exec(`INSERT INTO public.products(organization_id) VALUES ('${org}')`);
+    const result = await db.query<{ create_lifetime_purchase: string }>(
+      `SELECT public.create_lifetime_purchase($1,$2,1500,4,'2026-12-16')`, [org,owner]);
+    expect(result.rows[0].create_lifetime_purchase).toBeTruthy();
   } finally { await db.close(); }
 }, 30000);
 
