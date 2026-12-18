@@ -39,6 +39,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { createClient } from "@/lib/supabase/client";
 import { formatCurrency } from "@/lib/utils/format";
+import { displayStockQuantity, displayStockUnit } from '@/lib/inventory/yard-units';
 import { useCartStore, useAuthStore, useOrgStore } from "@/store";
 import { useI18n } from "@/i18n";
 import { useCopy } from "@/i18n/text";
@@ -826,20 +827,21 @@ function POSPageInner() {
                     </p>
                     <div className="mt-1.5 flex min-w-0 flex-col items-start gap-1">
                       <span className="tt-mono tt-tabular max-w-full break-words text-[13px] sm:text-[15px] font-bold text-primary">
-                        {formatCurrency(product.selling_price)} / <TranslatedText text={product.stock_unit || 'piece'} />
+                        {formatCurrency(product.selling_price)} / {product.stock_unit === 'half-yard' ? '0.5 yard' : <TranslatedText text={product.stock_unit || 'piece'} />}
                       </span>
                       {product.available_quantity <= 5 ? (
                         <Badge variant="warning" className="max-w-full whitespace-normal text-[11px] py-0">
-                          {product.available_quantity ? `${product.available_quantity} ${t.pos.units_left}` : 'Out of stock — update quantity on Products'}
+                          {product.available_quantity ? `${displayStockQuantity(product.stock_unit, product.available_quantity)} ${displayStockUnit(product.stock_unit)} left` : 'Out of stock — update quantity on Products'}
                         </Badge>
                       ) : (
                         <span className="text-[11px] tt-muted">
-                          {product.available_quantity} {t.pos.units_left}
+                          {displayStockQuantity(product.stock_unit, product.available_quantity)} {displayStockUnit(product.stock_unit)} left
                         </span>
                       )}
                     </div>
                   </button>
-                  {product.stock_unit !== 'pack' && (product.units_per_pack ?? 1) > 1 && <Button type="button" variant="outline" size="sm" className="mt-2 w-full" disabled={product.available_quantity < (product.units_per_pack ?? 1)} onClick={() => handleAddToCart(product, product.units_per_pack)}>Add 1 pack ({product.units_per_pack})</Button>}
+                  {product.stock_unit === 'half-yard' && <div className="mt-2 flex gap-1"><Button type="button" variant="outline" size="sm" disabled={product.available_quantity < 1} onClick={() => handleAddToCart(product, 1)}>+0.5 yd</Button><Button type="button" variant="outline" size="sm" disabled={product.available_quantity < 2} onClick={() => handleAddToCart(product, 2)}>+1 yd</Button><Button type="button" variant="outline" size="sm" disabled={product.available_quantity < 3} onClick={() => handleAddToCart(product, 3)}>+1.5 yd</Button></div>}
+                  {product.stock_unit !== 'pack' && (product.units_per_pack ?? 1) > 1 && <Button type="button" variant="outline" size="sm" className="mt-2 w-full" disabled={product.available_quantity < (product.units_per_pack ?? 1)} onClick={() => handleAddToCart(product, product.units_per_pack)}>Add 1 pack ({displayStockQuantity(product.stock_unit, product.units_per_pack ?? 1)} {displayStockUnit(product.stock_unit)})</Button>}
                   {product.stock_unit !== 'pack' && (product.units_per_pack ?? 1) >= 2 && (product.units_per_pack ?? 1) % 2 === 0 && <Button type="button" variant="outline" size="sm" className="mt-2 w-full" disabled={product.available_quantity < (product.units_per_pack ?? 1) / 2} onClick={() => handleAddToCart(product, (product.units_per_pack ?? 1) / 2)}>Add half pack ({(product.units_per_pack ?? 1) / 2})</Button>}
                   </div>
                 ),
@@ -939,9 +941,9 @@ function POSPageInner() {
                     {productVariantLabel(item.product)}
                   </p>
                   <p className="tt-mono text-xs tt-muted">
-                    {formatCurrency(item.unit_price)} / <TranslatedText text={item.product.stock_unit || 'piece'} />
+                    {formatCurrency(item.unit_price)} / {item.product.stock_unit === 'half-yard' ? '0.5 yard' : <TranslatedText text={item.product.stock_unit || 'piece'} />}
                   </p>
-                  {item.product.stock_unit !== 'pack' && (item.product.units_per_pack ?? 1) > 1 && <p className="text-xs text-muted-foreground">{item.quantity} individual units · {item.product.units_per_pack} per pack</p>}
+                  {item.product.stock_unit === 'half-yard' ? <p className="text-xs text-muted-foreground">{displayStockQuantity(item.product.stock_unit, item.quantity)} yards</p> : item.product.stock_unit !== 'pack' && (item.product.units_per_pack ?? 1) > 1 && <p className="text-xs text-muted-foreground">{item.quantity} individual units · {item.product.units_per_pack} per pack</p>}
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
                   <Button
@@ -954,7 +956,7 @@ function POSPageInner() {
                     <Minus className="h-3 w-3" strokeWidth={1.75} />
                   </Button>
                   <span className="tt-mono tt-tabular w-7 text-center text-sm font-medium">
-                    {item.quantity}
+                    {displayStockQuantity(item.product.stock_unit, item.quantity)}
                   </span>
                   <Button
                     variant="outline"

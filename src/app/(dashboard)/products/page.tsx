@@ -38,6 +38,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { adjustProductStock } from '@/lib/inventory/adjust-stock';
 import { receiveStockAtCost } from '@/lib/inventory/receive-stock';
+import { displayStockQuantity, displayStockUnit, toStoredStockQuantity } from '@/lib/inventory/yard-units';
 import type { Warehouse } from '@/types';
 import { compareListRows, useListPreference, type ListSort, type ProductGroup } from '@/lib/lists/preferences';
 import { getAllFromOfflineDB, saveToOfflineDB } from '@/lib/offline/db';
@@ -202,7 +203,7 @@ function ProductsPageInner() {
   const openAdjustment = (product: ProductWithStock) => {
     setAdjustProduct(product);
     setAdjustWarehouse(stockRows(product)[0]?.warehouse_id || warehouses[0]?.id || '');
-    setAdjustQuantity(String(stockRows(product)[0]?.quantity ?? 0)); setAdjustReason('Quantity updated from product page');
+    setAdjustQuantity(String(displayStockQuantity(product.stock_unit, stockRows(product)[0]?.quantity ?? 0))); setAdjustReason('Quantity updated from product page');
     setAdjustBuyingCost('');
     setAdjustExpiryDate('');
     setAdjustBatchNumber('');
@@ -228,8 +229,8 @@ function ProductsPageInner() {
   });
   const submitAdjustment = () => {
     if (!adjustProduct || !user || !adjustWarehouse) return;
-    const quantity = Number(adjustQuantity);
-    if (!Number.isSafeInteger(quantity) || quantity < 0) return toast.error(copy('Enter a valid whole-number quantity.'));
+    const quantity = toStoredStockQuantity(adjustProduct.stock_unit, Number(adjustQuantity));
+    if (quantity === null) return toast.error(adjustProduct.stock_unit === 'half-yard' ? 'Enter a whole or half yard, such as 0.5 or 1.5.' : copy('Enter a valid whole-number quantity.'));
     const row = stockRows(adjustProduct).find(item => item.warehouse_id === adjustWarehouse);
     const change = quantity - (row?.quantity ?? 0);
     if (change === 0) return setAdjustProduct(null);
@@ -530,11 +531,11 @@ function ProductsPageInner() {
                 <div><span className="tt-muted">{t.products.added}:</span> <span className="font-medium">{formatDate(viewProduct.created_at)}</span></div>
               </div>
               <div className="space-y-2 rounded-lg border border-border p-3">
-                <div className="flex items-center justify-between gap-3"><p className="font-medium">{copy('Stock by location')}</p><Badge variant={lowStock(viewProduct) ? 'warning' : 'success'}>{totalStock(viewProduct)} {copy(viewProduct.stock_unit || 'piece')}</Badge></div>
+                <div className="flex items-center justify-between gap-3"><p className="font-medium">{copy('Stock by location')}</p><Badge variant={lowStock(viewProduct) ? 'warning' : 'success'}>{displayStockQuantity(viewProduct.stock_unit, totalStock(viewProduct))} {displayStockUnit(viewProduct.stock_unit)}</Badge></div>
                 {stockRows(viewProduct).length ? stockRows(viewProduct).map(row => (
                   <div key={row.id} className="flex min-h-11 items-center justify-between border-t border-border pt-2 text-sm">
                     <span>{row.warehouse?.name || copy('Location')}</span>
-                    <span className={Number(row.quantity) <= Number(row.min_stock_level ?? 5) ? 'font-semibold text-[var(--c-warn)]' : 'font-semibold'}>{row.quantity}</span>
+                    <span className={Number(row.quantity) <= Number(row.min_stock_level ?? 5) ? 'font-semibold text-[var(--c-warn)]' : 'font-semibold'}>{displayStockQuantity(viewProduct.stock_unit, row.quantity)} {displayStockUnit(viewProduct.stock_unit)}</span>
                   </div>
                 )) : <p className="text-sm text-muted-foreground">{copy('No stock recorded at any location.')}</p>}
                 {canManageStock && <Button type="button" variant="outline" className="min-h-11 w-full" onClick={() => { setViewProduct(null); openAdjustment(viewProduct); }}><SlidersHorizontal className="h-4 w-4" />{t.inventory.adjust_stock}</Button>}
@@ -570,12 +571,12 @@ function ProductsPageInner() {
           <DialogHeader><DialogTitle>{t.inventory.adjust_stock}</DialogTitle></DialogHeader>
           {adjustProduct && <div className="space-y-4">
             <p className="font-medium">{productVariantLabel(adjustProduct)}</p>
-            <div className="space-y-2"><Label>{copy('Location')}</Label><Select value={adjustWarehouse} onValueChange={value => { setAdjustWarehouse(value); setAdjustQuantity(String(stockRows(adjustProduct).find(row => row.warehouse_id === value)?.quantity ?? 0)); }}><SelectTrigger><SelectValue placeholder={copy('Choose a location')} /></SelectTrigger><SelectContent>{warehouses.map(warehouse => <SelectItem key={warehouse.id} value={warehouse.id}>{warehouse.name}</SelectItem>)}</SelectContent></Select></div>
-            <div className="space-y-2"><Label>New quantity (individual units)</Label><Input type="number" min="0" step="1" value={adjustQuantity} onChange={event => setAdjustQuantity(event.target.value)} /></div>
-            {Number(adjustQuantity) > Number(stockRows(adjustProduct).find(row => row.warehouse_id === adjustWarehouse)?.quantity ?? 0) &&
+            <div className="space-y-2"><Label>{copy('Location')}</Label><Select value={adjustWarehouse} onValueChange={value => { setAdjustWarehouse(value); setAdjustQuantity(String(displayStockQuantity(adjustProduct.stock_unit, stockRows(adjustProduct).find(row => row.warehouse_id === value)?.quantity ?? 0))); }}><SelectTrigger><SelectValue placeholder={copy('Choose a location')} /></SelectTrigger><SelectContent>{warehouses.map(warehouse => <SelectItem key={warehouse.id} value={warehouse.id}>{warehouse.name}</SelectItem>)}</SelectContent></Select></div>
+            <div className="space-y-2"><Label>New quantity ({displayStockUnit(adjustProduct.stock_unit)})</Label><Input type="number" min="0" step={adjustProduct.stock_unit === 'half-yard' ? '0.5' : '1'} value={adjustQuantity} onChange={event => setAdjustQuantity(event.target.value)} /></div>
+            {(toStoredStockQuantity(adjustProduct.stock_unit, Number(adjustQuantity)) ?? 0) > Number(stockRows(adjustProduct).find(row => row.warehouse_id === adjustWarehouse)?.quantity ?? 0) &&
               <div className="space-y-2"><Label>{copy('Buying cost per unit for added stock')}</Label><Input type="number" min="0" step="0.01" value={adjustBuyingCost} onChange={event => setAdjustBuyingCost(event.target.value)} placeholder="0.00" /><Label htmlFor="product-stock-expiry">{copy('Expiry date for this delivery (optional)')}</Label><Input id="product-stock-expiry" type="date" value={adjustExpiryDate} onChange={event => setAdjustExpiryDate(event.target.value)} /><Label htmlFor="product-stock-batch">{copy('Batch or lot number (optional)')}</Label><Input id="product-stock-batch" maxLength={100} value={adjustBatchNumber} onChange={event => setAdjustBatchNumber(event.target.value)} /><p className="text-xs text-muted-foreground">{copy('This records the delivery expiry. Ordinary POS does not yet track how many items remain in each batch.')}</p></div>}
             <div className="space-y-2"><Label>Reason (optional)</Label><Textarea value={adjustReason} onChange={event => setAdjustReason(event.target.value)} /></div>
-            <p className="text-sm text-muted-foreground">{copy('Current stock at this location: {count}', { count: stockRows(adjustProduct).find(row => row.warehouse_id === adjustWarehouse)?.quantity ?? 0 })}</p>
+            <p className="text-sm text-muted-foreground">Current stock at this location: {displayStockQuantity(adjustProduct.stock_unit, stockRows(adjustProduct).find(row => row.warehouse_id === adjustWarehouse)?.quantity ?? 0)} {displayStockUnit(adjustProduct.stock_unit)}</p>
             <Button className="min-h-11 w-full" disabled={!adjustWarehouse || adjustQuantity === '' || adjustMutation.isPending} onClick={submitAdjustment}>Save quantity</Button>
           </div>}
         </DialogContent>
