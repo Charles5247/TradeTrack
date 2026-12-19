@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hasAIEntitlement, PLAN_ORDER } from '../entitlement';
+import { hasAIEntitlement, PLAN_ORDER, THRIVE_WELL_PIONEER_ORG_ID } from '../entitlement';
 import { MockAIProvider } from '../mock';
 describe('AI entitlement', () => {
   const state = { active: true, server_time: '2026-09-01T00:00:00Z' };
@@ -12,6 +12,12 @@ describe('AI entitlement', () => {
     expect(hasAIEntitlement({ ...state, active: false, plan_id: PLAN_ORDER[4] })).toBe(false);
     expect(hasAIEntitlement({ ...state, server_time: 'invalid', plan_id: PLAN_ORDER[4] })).toBe(false);
     expect(hasAIEntitlement({ ...state, plan_id: 'Growth' })).toBe(false);
+  });
+  it('grants only active Thrive-Well the pioneer exception', () => {
+    expect(hasAIEntitlement({ ...state, organization_id: THRIVE_WELL_PIONEER_ORG_ID, plan_id: PLAN_ORDER[1] })).toBe(true);
+    expect(hasAIEntitlement({ ...state, organization_id: '00000000-0000-0000-0000-000000000000', plan_id: PLAN_ORDER[1] })).toBe(false);
+    expect(hasAIEntitlement({ ...state, organization_id: THRIVE_WELL_PIONEER_ORG_ID, active: false })).toBe(false);
+    expect(hasAIEntitlement({ ...state, organization_id: THRIVE_WELL_PIONEER_ORG_ID, server_time: 'invalid' })).toBe(false);
   });
 });
 describe('mock assistant', () => {
