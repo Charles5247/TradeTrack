@@ -49,9 +49,10 @@ type ProductStockRow = { id: string; warehouse_id: string; quantity: number; min
 type ProductWithStock = Product & { inventory?: ProductStockRow[]; category?: { name?: string } | null; supplier?: { name?: string } | null };
 const formatUnitCost = (value: number) => new Intl.NumberFormat('en-NG', { style: 'currency', currency: getAppCurrency(), minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
 
-async function fetchProducts(user: { id: string; organization_id?: string | null; role: string } | null, search?: string, categoryId?: string, sort: ListSort = 'az') {
+async function fetchProducts(user: { id: string; organization_id?: string | null; role: string } | null, search?: string, categoryId?: string, sort: ListSort = 'az', warehouseId = 'all') {
   const visibleIds = await visibleWarehouseIds(user);
   if (visibleIds?.size === 0) return [];
+  if (warehouseId !== 'all' && visibleIds && !visibleIds.has(warehouseId)) return [];
   const cached = async () => {
     const [products, inventory, warehouses] = await Promise.all([
       getAllFromOfflineDB<ProductWithStock>('products'),
@@ -60,8 +61,8 @@ async function fetchProducts(user: { id: string; organization_id?: string | null
     ]);
     const term = search?.toLowerCase();
     return products.filter(p => (!term || [p.name, p.sku, p.barcode].some(value => value?.toLowerCase().includes(term))) && (!categoryId || categoryId === 'all' || p.category_id === categoryId))
-      .map(p => ({ ...p, inventory: inventory.filter(row => row.product_id === p.id && (!visibleIds || visibleIds.has(row.warehouse_id))).map(row => ({ ...row, warehouse: { name: warehouses.find(w => w.id === row.warehouse_id)?.name || '' } })) }))
-      .filter(p => !visibleIds || p.inventory.length > 0)
+      .map(p => ({ ...p, inventory: inventory.filter(row => row.product_id === p.id && (!visibleIds || visibleIds.has(row.warehouse_id)) && (warehouseId === 'all' || row.warehouse_id === warehouseId)).map(row => ({ ...row, warehouse: { name: warehouses.find(w => w.id === row.warehouse_id)?.name || '' } })) }))
+      .filter(p => warehouseId !== 'all' ? p.inventory.length > 0 : !visibleIds || p.inventory.length > 0)
       .sort((a, b) => sort === 'newest' ? String(b.created_at).localeCompare(String(a.created_at)) : sort === 'oldest' ? String(a.created_at).localeCompare(String(b.created_at)) : (sort === 'za' ? -1 : 1) * a.name.localeCompare(b.name));
   };
   if (isOffline()) return cached();
@@ -72,7 +73,7 @@ async function fetchProducts(user: { id: string; organization_id?: string | null
   for (let start = 0; ; start += pageSize) {
     let query = supabase
       .from('products')
-      .select(`*, category:categories(name), supplier:suppliers(name), inventory${visibleIds ? '!inner' : ''}(id,warehouse_id,quantity,min_stock_level,warehouse:warehouses(name))`)
+      .select(`*, category:categories(name), supplier:suppliers(name), inventory${visibleIds || warehouseId !== 'all' ? '!inner' : ''}(id,warehouse_id,quantity,min_stock_level,warehouse:warehouses(name))`)
       .order(sort === 'newest' || sort === 'oldest' ? 'created_at' : 'name', { ascending: sort === 'az' || sort === 'oldest' })
       .order('id', { ascending: sort !== 'newest' })
       .range(start, start + pageSize - 1);
@@ -83,7 +84,8 @@ async function fetchProducts(user: { id: string; organization_id?: string | null
     if (categoryId && categoryId !== 'all') {
       query = query.eq('category_id', categoryId);
     }
-    if (visibleIds) query = query.in('inventory.warehouse_id', [...visibleIds]);
+    if (warehouseId !== 'all') query = query.eq('inventory.warehouse_id', warehouseId);
+    else if (visibleIds) query = query.in('inventory.warehouse_id', [...visibleIds]);
 
     const { data, error } = await query;
     if (error) throw error;
@@ -138,6 +140,7 @@ function ProductsPageInner() {
   const canManageStock = user?.role === 'business_owner' || user?.role === 'admin';
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [warehouseFilter, setWarehouseFilter] = useState('all');
   const preferenceKey = `trackasuwa:list:products:${user?.id || 'session'}`;
   const [sort, setSort] = useListPreference<ListSort>(`${preferenceKey}:sort`, 'az');
   const [groupBy, setGroupBy] = useListPreference<ProductGroup>(`${preferenceKey}:group`, 'none');
@@ -153,9 +156,9 @@ function ProductsPageInner() {
   const [adjustReason, setAdjustReason] = useState('');
 
   const { data: products = [], isLoading, error: pageError, refetch: retryPage } = useQuery({
-    queryKey: ['products', user?.id, search, categoryFilter, sort],
+    queryKey: ['products', user?.id, search, categoryFilter, warehouseFilter, sort],
     networkMode: 'always',
-    queryFn: () => fetchProducts(user, search || undefined, categoryFilter, sort),
+    queryFn: () => fetchProducts(user, search || undefined, categoryFilter, sort, warehouseFilter),
   });
 
   const { data: categories = [] } = useQuery({
@@ -313,6 +316,13 @@ function ProductsPageInner() {
                 {categories.map((cat: { id: string; name: string }) => (
                   <SelectItem key={cat.id} value={cat.id}>{cat.name}</SelectItem>
                 ))}
+              </SelectContent>
+            </Select>
+            <Select value={warehouseFilter} onValueChange={setWarehouseFilter}>
+              <SelectTrigger aria-label="Filter by location" className="w-full sm:w-48"><SelectValue placeholder="All locations" /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All locations</SelectItem>
+                {warehouses.map(warehouse => <SelectItem key={warehouse.id} value={warehouse.id}>{warehouse.name}</SelectItem>)}
               </SelectContent>
             </Select>
             <Select value={sort} onValueChange={value => setSort(value as ListSort)}>

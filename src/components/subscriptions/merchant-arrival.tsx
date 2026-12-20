@@ -30,21 +30,44 @@ export function MerchantArrival() {
   const attempted = React.useRef('');
 
   React.useEffect(() => {
-    if (!user?.organization_id) { attempted.current = ''; setStage('loading'); return; }
+    if (!user?.organization_id) { attempted.current = ''; return; }
     if (user.status !== 'active' || user.must_change_password || isPos) return;
     if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('reference')) {
-      setStage('offer');
+      queueMicrotask(() => setStage('offer'));
       return;
     }
-    const key = `${user.id}:${user.organization_id}`;
-    if (attempted.current === key) return;
-    attempted.current = key;
+    const key = `trackasuwa:arrival:${user.id}:${user.organization_id}`;
     let cancelled = false;
-    void verifySubscription(user.organization_id).then(result => {
-      if (!cancelled) { setDays(subscriptionDaysLeft(result)); setStage('welcome'); }
-    }).catch(() => { if (!cancelled) setStage('welcome'); });
-    return () => { cancelled = true; };
+    const arrive = () => {
+      if (document.visibilityState === 'hidden') return;
+      const lastSeen = Number(window.localStorage.getItem(key) || 0);
+      if (attempted.current === key && Date.now() - lastSeen < 30 * 60_000) return;
+      if (Date.now() - lastSeen < 30 * 60_000) return;
+      attempted.current = key;
+      window.localStorage.setItem(key, String(Date.now()));
+      void verifySubscription(user.organization_id!).then(result => {
+        if (!cancelled) { setDays(subscriptionDaysLeft(result)); setStage('welcome'); }
+      }).catch(() => { if (!cancelled) setStage('welcome'); });
+    };
+    const recordHidden = () => {
+      if (document.visibilityState === 'hidden' && attempted.current === key)
+        window.localStorage.setItem(key, String(Date.now()));
+    };
+    arrive();
+    document.addEventListener('visibilitychange', recordHidden);
+    document.addEventListener('visibilitychange', arrive);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', recordHidden);
+      document.removeEventListener('visibilitychange', arrive);
+    };
   }, [user?.id, user?.organization_id, user?.status, user?.must_change_password, isPos]);
+
+  React.useEffect(() => {
+    if (!user?.organization_id || document.visibilityState === 'hidden') return;
+    const key = `trackasuwa:arrival:${user.id}:${user.organization_id}`;
+    if (attempted.current === key) window.localStorage.setItem(key, String(Date.now()));
+  }, [pathname, user?.id, user?.organization_id]);
 
   const next = () => setStage(current => current === 'welcome' && days !== null ? 'reminder' : 'offer');
   return <>

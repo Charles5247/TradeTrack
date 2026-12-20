@@ -136,7 +136,8 @@ export function Header() {
         await clearCachedSession(user.id);
       }
       clearOfflineAuthSession();
-      await supabase.auth.signOut();
+      await supabase.auth.signOut({ scope: 'local' });
+      if (user?.id && user.organization_id) window.localStorage.removeItem(`trackasuwa:arrival:${user.id}:${user.organization_id}`);
       setSignOutConfirmOpen(false);
       setUser(null);
       router.push("/login");

@@ -132,6 +132,15 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
     const name = categoryName.trim();
     const orgId = organization?.id || useAuthStore.getState().user?.organization_id;
     if (!name || !orgId) return;
+    const normalizedName = name.replace(/\s+/gu, ' ').toLocaleLowerCase();
+    const existing = [...categories, ...createdCategories].find(category =>
+      category.name.trim().replace(/\s+/gu, ' ').toLocaleLowerCase() === normalizedName);
+    if (existing) {
+      setValue('category_id', existing.id, { shouldDirty: true });
+      setIsAddingCategory(false);
+      toast.info('This category already exists. It has been selected.');
+      return;
+    }
     setIsSavingCategory(true);
     try {
       let data!: { id: string; name: string };
@@ -379,7 +388,9 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
 
       onSuccess();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to save product';
+      const msg = err instanceof Error ? err.message :
+        err && typeof err === 'object' && 'message' in err && typeof err.message === 'string'
+          ? err.message : 'Failed to save product';
       toast.error(msg);
     } finally {
       setIsLoading(false);
@@ -426,10 +437,13 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       <div className={showMore ? 'space-y-2' : 'hidden'}>
         <Label htmlFor="stock_unit">{copy('Selling unit')}</Label>
         <select id="stock_unit" {...register('stock_unit')} className="min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2">
-          {Array.from(new Set([...workflow.units,watch('stock_unit')||'piece'])).map(unit=><option key={unit} value={unit}>{unit === 'half-yard' ? 'Yards (including 0.5)' : copy(unit)}</option>)}
+          {Array.from(new Set([...workflow.units,watch('stock_unit')||'piece']))
+            .filter(unit => product?.stock_unit === 'yard' ? unit !== 'half-yard' : unit !== 'yard')
+            .map(unit=><option key={unit} value={unit}>{unit === 'half-yard' || unit === 'yard' ? 'Yards' : copy(unit)}</option>)}
         </select>
         <p className="text-xs text-muted-foreground">{copy('Stock quantities and prices use this unit. Use whole units; use g, mL or cm for smaller quantities.')}</p>
         {watch('stock_unit') === 'half-yard' && <p className="text-xs text-muted-foreground">Enter stock as 0.5, 1, 1.5 yards and so on. Enter buying and selling prices for each 0.5 yard. For example, if 1 yard is ₦2,000, enter ₦1,000 as the selling price.</p>}
+        {product?.stock_unit === 'yard' && <p className="text-xs text-muted-foreground">This product has whole-yard stock history. Contact support to convert its existing stock safely before selling half yards.</p>}
         <p className="text-xs text-muted-foreground">{copy('Create a separate SKU for every size, colour, model or pack size you stock.')}</p>
       </div>
       {showMore && (workflow.variant || product?.variant_size || product?.variant_colour) && <div className="grid grid-cols-2 gap-4">

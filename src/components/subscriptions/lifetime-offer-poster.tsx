@@ -69,7 +69,7 @@ export function LifetimeOfferPoster() {
   }) : null;
 
   return <Dialog open={open} onOpenChange={setOpen}>
-    <DialogContent className="max-w-3xl gap-0 overflow-y-auto border-[#f5b838]/40 bg-[#061b69] p-0 text-white">
+    <DialogContent className="max-h-[90dvh] w-[calc(100vw-1rem)] max-w-3xl gap-0 overflow-y-auto border-[#f5b838]/40 bg-[#061b69] p-0 text-white">
       <div className="bg-[radial-gradient(circle_at_top_right,#203e9a_0%,transparent_45%)] px-5 pb-6 pt-8 sm:px-9">
         <p className="text-sm font-bold tracking-wide text-[#f8bd42]">TracKasuwa · Lifetime Founding Offer</p>
         <DialogTitle className="mt-4 max-w-xl text-left text-3xl font-extrabold leading-tight text-white sm:text-5xl">

@@ -51,7 +51,7 @@ export async function signIn(email: string, password: string) {
 export async function signOut() {
   const supabase = await createClient();
   if (supabase) {
-    await supabase.auth.signOut();
+    await supabase.auth.signOut({ scope: 'local' });
   }
   redirect('/login');
 }

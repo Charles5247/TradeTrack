@@ -8,7 +8,6 @@ import type { User } from "@/types";
 import {
   cacheUserSession,
   clearCachedSession,
-  getAnyCachedSession,
 } from "@/lib/offline/db";
 import {
   getOfflineAuthSession,
@@ -27,11 +26,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const supabase = createClient();
 
     const loadCachedUser = async () => {
-      const cached = await getAnyCachedSession();
       const offlineSession = getOfflineAuthSession();
-      if (cached) {
-        setUser(cached.profile as unknown as User);
-      } else if (offlineSession) {
+      if (offlineSession) {
         setUser(offlineSession.profile as unknown as User);
       } else {
         setUser(null);
@@ -158,15 +154,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // fall back to, treat this as a failed-refresh false alarm
         // rather than a real sign-out.
         if (typeof navigator !== "undefined" && navigator.onLine === false) {
-          const cached = await getAnyCachedSession();
           const offlineSession = getOfflineAuthSession();
-          if (cached || offlineSession) {
+          if (offlineSession) {
             console.warn(
               "[offline] Ignoring SIGNED_OUT while offline — restoring cached session",
             );
-            setUser(
-              (cached?.profile ?? offlineSession?.profile) as unknown as User,
-            );
+            setUser(offlineSession.profile as unknown as User);
             return;
           }
         }
