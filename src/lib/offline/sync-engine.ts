@@ -244,6 +244,7 @@ class SyncEngine {
         isAuthRetryableFetchError(err) ||
         (err instanceof TypeError &&
           /fetch|network|load failed/i.test(err.message)) ||
+        (err instanceof Error && /failed to fetch|network request failed|load failed/i.test(err.message)) ||
         (err instanceof Error && err.message === SYNC_AUTH_TIMEOUT);
       if (isNetworkFailure) {
         // Keep automatic retries enabled: an unreachable endpoint does not
