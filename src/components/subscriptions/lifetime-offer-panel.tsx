@@ -11,6 +11,9 @@ interface Tier { product_limit: number; cashier_limit: number; price_kobo: numbe
 interface Instalment { id: string; sequence: number; amount_kobo: number; due_at: string; paid_at: string | null; payment_method: string | null }
 interface Offer { available: boolean; needsState?: boolean; state?: string; productCount?: number;
   termsVersion?: string; instalmentOptions?: number[]; tiers?: Tier[];
+  privatePoster?: { split_initial_kobo: number; split_monthly_kobo: number; split_product_limit: number;
+    full_initial_kobo: number; full_instalments: number; full_product_limit: number;
+    full_yearly_care_kobo: number; closes_at: string };
   purchase?: { id: string; status: string; tier_product_limit: number; care_status: string; care_due_at: string | null };
   instalments?: Instalment[]; upgrade?: { id: string; target_product_limit: number; amount_kobo: number; status: string } | null }
 
@@ -60,10 +63,17 @@ export function LifetimeOfferPanel() {
   }
   if (loading) return null;
   if (!offer) return error ? <p role="alert" className="text-sm text-destructive">Lifetime offer information could not load: {error}</p> : null;
-  if (!offer.available && !offer.needsState && !offer.purchase) return null;
+  if (!offer.available && !offer.needsState && !offer.purchase && !offer.privatePoster) return null;
   const selected = offer.tiers?.find(item => item.product_limit === tier);
   return <Card className="border-primary/40"><CardContent className="space-y-4 py-5">
-    <div><h2 className="text-xl font-semibold">Lifetime Founding Offer</h2><p className="text-sm text-muted-foreground">Limited slots</p></div>
+    <div><h2 className="text-xl font-semibold">Lifetime Founding Offer</h2>{!offer.privatePoster && <p className="text-sm text-muted-foreground">Limited slots</p>}</div>
+    {offer.privatePoster && <div className="space-y-2 rounded-lg border border-primary/30 p-4">
+      <h3 className="font-semibold">Your private founding offer</h3>
+      <p>Choose between staying on your existing monthly agreement, a {money(offer.privatePoster.split_initial_kobo)} initial payment plus {money(offer.privatePoster.split_monthly_kobo)} monthly for up to {offer.privatePoster.split_product_limit} products, or {money(offer.privatePoster.full_initial_kobo)} in {offer.privatePoster.full_instalments} parts for up to {offer.privatePoster.full_product_limit} products.</p>
+      <p className="text-sm">The full lifetime option has {money(offer.privatePoster.full_yearly_care_kobo)} yearly cloud and support from year two. Valid until {new Date(new Date(offer.privatePoster.closes_at).getTime() - 1).toLocaleDateString('en-NG', { timeZone: 'Africa/Lagos' })}.</p>
+      <p className="text-sm">Contact Trackasuwa to choose and confirm the private terms before paying.</p>
+      <a href="mailto:support@trackasuwa.com?subject=Founding%20Merchant%20Offer" className="text-sm font-semibold text-primary underline">Contact support</a>
+    </div>}
     {offer.needsState && <div className="space-y-2"><p>Set your business state to check eligibility.</p>
       <select aria-label="Business state" className="rounded border bg-background p-2" value={state} onChange={event => setState(event.target.value)}>
         <option value="">Choose state</option>{NIGERIAN_STATES.map(name => <option key={name} value={name}>{name}</option>)}

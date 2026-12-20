@@ -423,6 +423,7 @@ export type Database = {
           id: string;
           organization_id: string;
           name: string;
+          merged_into: string | null;
           description: string | null;
           color: string | null;
           created_at: string;
@@ -431,6 +432,7 @@ export type Database = {
           id?: string;
           organization_id: string;
           name: string;
+          merged_into?: string | null;
           description?: string | null;
           color?: string | null;
           created_at?: string;
@@ -1293,6 +1295,7 @@ export type Database = {
       [_ in never]: never;
     };
     Functions: {
+      merge_duplicate_categories: { Args: { p_source: string; p_target: string }; Returns: number };
       restore_optional_menu_tools: { Args: Record<string, never>; Returns: void };
       verify_business_subscription: { Args: Record<string, never>; Returns: { organization_id: string; active: boolean; server_time: string; plan_id: string | null; trial_ends_at: string | null; valid_until: string | null } };
       reserve_ai_job: { Args: { job_kind: string }; Returns: string };
