@@ -75,6 +75,24 @@ it('shows the owner a billing link and hides unavailable offers', async () => {
   await second.cleanup();
 });
 
+it('shows a private offer only with its server-provided prices and no checkout action', async () => {
+  state.user.role = 'business_owner';
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+    available: true, kind: 'private', closesAt: '2027-01-12T00:00:00+01:00',
+    monthlyKobo: 4500000, splitInitialKobo: 20000000, splitMonthlyKobo: 2000000,
+    splitProductLimit: 500, fullInitialKobo: 120000000, fullInstalments: 4,
+    fullProductLimit: 1500, fullYearlyCareKobo: 6000000,
+  }) }));
+  const view = await mount();
+  expect(view.host.textContent).toContain('Your Founding Merchant Offer');
+  expect(view.host.textContent).toContain('Stay Monthly');
+  expect(view.host.textContent).toContain('Split Plan');
+  expect(view.host.textContent).toContain('Full Lifetime');
+  expect(view.host.querySelector('a[href="/subscriptions"]')).toBeNull();
+  expect(view.host.querySelector('a[href^="mailto:"]')).not.toBeNull();
+  await view.cleanup();
+});
+
 it('does not fetch during checkout or for a platform owner', async () => {
   state.pathname = '/pos';
   const checkout = await mount();

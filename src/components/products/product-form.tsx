@@ -26,7 +26,7 @@ import { industryProfile, type StockUnit } from '@/lib/industries';
 import { generateId } from '@/lib/utils/id';
 import { adjustProductStock } from '@/lib/inventory/adjust-stock';
 import { receiveStockAtCost } from '@/lib/inventory/receive-stock';
-import { displayStockQuantity, toStoredStockQuantity } from '@/lib/inventory/yard-units';
+import { displayStockQuantity, productSaveErrorMessage, productUnitChangeError, toStoredStockQuantity, visibleStockUnits } from '@/lib/inventory/yard-units';
 import { addToSyncQueue, getAllFromOfflineDB, getDB, saveToOfflineDB } from '@/lib/offline/db';
 import { isOffline } from '@/lib/utils/network';
 import { useAuthStore } from '@/store';
@@ -179,6 +179,8 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       toast.error('This is a cached product. Reconnect and look up the code again before saving.');
       return;
     }
+    const unitChangeError = productUnitChangeError(product?.stock_unit, data.stock_unit, isOffline());
+    if (unitChangeError) return toast.error(unitChangeError);
     setIsLoading(true);
     try {
       const openingQuantity = toStoredStockQuantity(data.stock_unit, Number(quantity));
@@ -273,7 +275,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       };
 
       const retireMissingPhoto = async () => {
-        if (!product || product.image_url === imageUrl) return;
+        if (!product || (product.image_url ?? null) === imageUrl) return;
         const db = await getDB();
         const failed = await db.getAllFromIndex('sync_queue', 'by-status', 'failed');
         for (const entry of failed) {
@@ -283,6 +285,8 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         }
       };
       const saveOffline = async () => {
+        const offlineUnitError = productUnitChangeError(product?.stock_unit, data.stock_unit, true);
+        if (offlineUnitError) throw new Error(offlineUnitError);
         const now = new Date().toISOString();
         const imageId = imageUrl?.startsWith('offline-image:') ? imageUrl.slice('offline-image:'.length) : null;
         const serverPayload = { ...payload, id, image_url: imageId ? null : payload.image_url, updated_at: now, ...(!product ? { created_at: now } : {}) };
@@ -388,10 +392,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
 
       onSuccess();
     } catch (err) {
-      const msg = err instanceof Error ? err.message :
-        err && typeof err === 'object' && 'message' in err && typeof err.message === 'string'
-          ? err.message : 'Failed to save product';
-      toast.error(msg);
+      toast.error(productSaveErrorMessage(err));
     } finally {
       setIsLoading(false);
     }
@@ -411,7 +412,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
             setScannedProduct(match);
             setCachedMatch(cached);
             setImageUrl(match.image_url ?? null);
-            reset({ stock_unit:(match.stock_unit as StockUnit)||'piece',variant_size:match.variant_size||'',variant_colour:match.variant_colour||'',model:match.model||'',name: match.name, make: match.make || '', description: match.description || '', sku: match.sku, barcode: match.barcode || '', selling_price: match.selling_price, cost_price: match.cost_price, category_id: match.category_id || null, status: match.status as ProductFormData['status'] });
+            reset({ stock_unit:(match.stock_unit as StockUnit)||'piece',variant_size:match.variant_size||'',variant_colour:match.variant_colour||'',model:match.model||'',name: match.name, make: match.make || '', description: match.description || '', sku: match.sku, units_per_pack:match.units_per_pack||1, barcode: match.barcode || '', selling_price: match.selling_price, cost_price: match.cost_price, category_id: match.category_id || null, status: match.status as ProductFormData['status'] });
           }}
           onCodeSelected={code => setValue('barcode', code, { shouldDirty: true })}
         />
@@ -437,15 +438,16 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       <div className={showMore ? 'space-y-2' : 'hidden'}>
         <Label htmlFor="stock_unit">{copy('Selling unit')}</Label>
         <select id="stock_unit" {...register('stock_unit')} className="min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2">
-          {Array.from(new Set([...workflow.units,watch('stock_unit')||'piece']))
-            .filter(unit => product?.stock_unit === 'yard' ? unit !== 'half-yard' : unit !== 'yard')
+          {visibleStockUnits(workflow.units, product?.stock_unit || watch('stock_unit') || 'piece')
             .map(unit=><option key={unit} value={unit}>{unit === 'half-yard' || unit === 'yard' ? 'Yards' : copy(unit)}</option>)}
         </select>
-        <p className="text-xs text-muted-foreground">{copy('Stock quantities and prices use this unit. Use whole units; use g, mL or cm for smaller quantities.')}</p>
+        <p className="text-xs text-muted-foreground">{watch('stock_unit') === 'half-yard'
+          ? 'Enter yards as 0.5, 1, 1.5, 2 and so on.'
+          : copy('Stock quantities and prices use this unit. Use whole units; use g, mL or cm for smaller quantities.')}</p>
         {watch('stock_unit') === 'half-yard' && <p className="text-xs text-muted-foreground">Enter stock as 0.5, 1, 1.5 yards and so on. Enter buying and selling prices for each 0.5 yard. For example, if 1 yard is ₦2,000, enter ₦1,000 as the selling price.</p>}
-        {product?.stock_unit === 'yard' && <p className="text-xs text-muted-foreground">This product has whole-yard stock history. Contact support to convert its existing stock safely before selling half yards.</p>}
         <p className="text-xs text-muted-foreground">{copy('Create a separate SKU for every size, colour, model or pack size you stock.')}</p>
       </div>
+      {product?.stock_unit === 'yard' && <p role="note" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">This product was recorded in whole yards. To sell 0.5 yard, first finish pending uploads on every device, then ask support to transfer its remaining stock to a half-yard product. Past sales stay unchanged. Do not change its unit or create duplicate stock yourself.</p>}
       {showMore && (workflow.variant || product?.variant_size || product?.variant_colour) && <div className="grid grid-cols-2 gap-4">
         <div><Label htmlFor="variant_size">{copy('Size')}</Label><Input id="variant_size" {...register('variant_size')} maxLength={60}/></div>
         <div><Label htmlFor="variant_colour">{copy('Colour')}</Label><Input id="variant_colour" {...register('variant_colour')} maxLength={60}/></div>

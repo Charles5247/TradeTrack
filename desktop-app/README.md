@@ -96,6 +96,12 @@ The default production origin is `https://www.trackasuwa.com`.
 Changing the origin gives the app a separate service worker and IndexedDB store.
 Before switching an existing installation, confirm its pending offline uploads
 have synced on the old origin; do not uninstall an app holding unsynced data.
+Version 1.0.3 identifies the next installer built with this production default.
+If a customer's copy still opens a Vercel address, inspect its
+`TracKasuwa_APP_URL` environment override and `TracKasuwa-config.json` first.
+Do not silently redirect that copy: queued sales and photos belong to its old
+origin. After its pending uploads finish, install the newly published EXE over
+the existing app and verify the launch URL before handing it back to the shop.
 
 Whichever method is used, the shell always launches at `{domain}/dashboard`
 (see `DEFAULT_LAUNCH_PATH` / `getLaunchUrl()` in `config.js`), not the

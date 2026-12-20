@@ -299,12 +299,12 @@ function POSPageInner() {
   const { data: categories = [] } = useQuery({
     queryKey: ['pos-categories', user?.organization_id],
     queryFn: async () => {
-      const cached = () => getAllFromOfflineDB<{ id: string; name: string }>('categories');
+      const cached = async () => (await getAllFromOfflineDB<{ id: string; name: string; merged_into?: string | null }>('categories')).filter(row => !row.merged_into);
       if (!navigator.onLine) return cached();
-      const { data, error } = await createClient().from('categories').select('id,name').order('name');
+      const { data, error } = await createClient().from('categories').select('id,name,merged_into').order('name');
       if (error) return cached();
       if (data?.length) await saveToOfflineDB('categories', data);
-      return data || [];
+      return (data || []).filter(row => !row.merged_into);
     },
     enabled: Boolean(user?.organization_id),
   });

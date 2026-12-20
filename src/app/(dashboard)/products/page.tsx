@@ -32,6 +32,7 @@ import { formatCurrency, formatDate, getAppCurrency } from '@/lib/utils/format';
 import type { Product } from '@/types';
 import { ProductForm } from '@/components/products/product-form';
 import { OfflineProductImage } from '@/components/products/offline-product-image';
+import { activeCategories, DuplicateCategoryMerge } from '@/components/products/duplicate-category-merge';
 import { useI18n } from '@/i18n';
 import { useAuthStore } from '@/store';
 import { Label } from '@/components/ui/label';
@@ -165,6 +166,7 @@ function ProductsPageInner() {
     queryKey: ['categories'],
     queryFn: fetchCategories,
   });
+  const visibleCategories = activeCategories(categories);
   const { data: warehouses = [] } = useQuery({
     queryKey: ['warehouses'],
     networkMode: 'always',
@@ -295,6 +297,9 @@ function ProductsPageInner() {
         </div>}
       </div>
 
+      {canManageStock && <DuplicateCategoryMerge categories={categories} onMerged={async () => {
+        await Promise.all([queryClient.invalidateQueries({ queryKey: ['categories'] }), queryClient.invalidateQueries({ queryKey: ['products'] })]);
+      }} />}
       {/* Filters */}
       <Card>
         <CardContent className="p-4">
@@ -313,7 +318,7 @@ function ProductsPageInner() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">{t.products.all_categories}</SelectItem>
-                {categories.map((cat: { id: string; name: string }) => (
+                {visibleCategories.map((cat: { id: string; name: string }) => (
                   <SelectItem key={cat.id} value={cat.id}>{cat.name}</SelectItem>
                 ))}
               </SelectContent>
@@ -486,7 +491,7 @@ function ProductsPageInner() {
           </DialogHeader>
           <ProductForm
             product={editProduct}
-            categories={categories}
+            categories={visibleCategories}
             onSuccess={() => {
               setIsFormOpen(false);
               setEditProduct(null);
