@@ -45,6 +45,7 @@ it('shows Kaduna terms to cashier without a checkout action on each app load', a
   expect(first.host.textContent).toContain('Smarter shop. Pay small small.');
   expect(first.host.textContent).toContain('4 × ₦25,000');
   expect(first.host.textContent).toContain('Ask your business owner');
+  expect(first.host.textContent).toContain('11 January 2027');
   expect(first.host.querySelector('a[href="/subscriptions"]')).toBeNull();
   await first.cleanup();
   const second = await mount();
@@ -57,7 +58,7 @@ it('offers a lifetime tier even to a shop with one product', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true,
     json: async () => ({ ...available, productCount: 1 }) }));
   const view = await mount();
-  expect(view.host.textContent).toContain('0–300');
+  expect(view.host.textContent).toContain('101–300');
   expect(view.host.textContent).toContain('Smallest fit today');
   await view.cleanup();
 });

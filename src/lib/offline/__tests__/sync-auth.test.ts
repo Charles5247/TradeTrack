@@ -19,6 +19,7 @@ afterEach(() => { syncEngine!.stopAutoSync(); vi.useRealTimers(); vi.restoreAllM
 
 it.each([
   new TypeError('Failed to fetch'),
+  new Error('Failed to fetch Supabase: POST storage/v1/object'),
   new AuthRetryableFetchError('Failed to fetch', 0),
 ])('preserves queue and retries after network failure: %s', async (error) => {
   const db = await getDB();

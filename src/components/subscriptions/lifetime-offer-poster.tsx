@@ -64,7 +64,7 @@ export function LifetimeOfferPoster() {
   if (!offer?.available || !offer.state || !offer.tiers || !offer.instalments) return null;
   const kano = offer.state === 'kano';
   const currentTier = offer.tiers.find(tier => tier.product_limit >= (offer.productCount ?? 0));
-  const closeDate = offer.closesAt ? new Date(offer.closesAt).toLocaleDateString('en-NG', {
+  const closeDate = offer.closesAt ? new Date(new Date(offer.closesAt).getTime() - 1).toLocaleDateString('en-NG', {
     day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Africa/Lagos',
   }) : null;
 
@@ -91,7 +91,7 @@ export function LifetimeOfferPoster() {
               <th className="p-3">Or split in {offer.instalments}</th>
             </tr></thead>
             <tbody>{offer.tiers.map((tier, index) => {
-              const first = index === 0 ? 0 : offer.tiers![index - 1].product_limit + 1;
+              const first = index === 0 ? 101 : offer.tiers![index - 1].product_limit + 1;
               const instalment = Math.floor(tier.price_kobo / offer.instalments!);
               const last = tier.price_kobo - instalment * (offer.instalments! - 1);
               return <tr key={tier.product_limit} className={`border-t border-white/20 ${currentTier?.product_limit === tier.product_limit ? 'bg-[#f5b838]/25' : 'bg-white/5'}`}>
