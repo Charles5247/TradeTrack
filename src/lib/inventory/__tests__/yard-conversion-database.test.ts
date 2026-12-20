@@ -18,7 +18,7 @@ beforeAll(async () => {
     CREATE TABLE users(id uuid PRIMARY KEY, organization_id uuid, role text, status text);
     CREATE TABLE warehouses(id uuid PRIMARY KEY);
     CREATE TABLE products(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), organization_id uuid,
-      name text, make text, description text, image_url text, sku text, selling_price numeric(12,2),
+      name text, make text, description text, image_url text, sku text, barcode text, selling_price numeric(12,2),
       cost_price numeric(12,2), category_id uuid, supplier_id uuid, status text, created_by uuid,
       stock_unit text, variant_size text, variant_colour text, model text, units_per_pack integer,
       medical_stock_managed boolean DEFAULT false, UNIQUE(organization_id,sku));
@@ -53,8 +53,8 @@ beforeAll(async () => {
     INSERT INTO organizations VALUES('${org}');
     INSERT INTO users VALUES('${owner}','${org}','business_owner','active');
     INSERT INTO warehouses VALUES('${warehouse}');
-    INSERT INTO products(id,organization_id,name,sku,selling_price,cost_price,status,stock_unit,units_per_pack)
-      VALUES('${oldProduct}','${org}','Lace','LACE-1',1500,800,'active','yard',1);
+    INSERT INTO products(id,organization_id,name,sku,barcode,selling_price,cost_price,status,stock_unit,units_per_pack)
+      VALUES('${oldProduct}','${org}','Lace','LACE-1','SCAN-LACE',1500,800,'active','yard',1);
     INSERT INTO inventory(organization_id,product_id,warehouse_id,quantity,min_stock_level)
       VALUES('${org}','${oldProduct}','${warehouse}',5,2);
     INSERT INTO sale_items(product_id) VALUES('${oldProduct}');`);
@@ -86,6 +86,8 @@ it('moves current stock atomically while retaining historical sale product and i
       { product_id: replacement, quantity: 10, min_stock_level: 4 },
     ]);
   expect((await db.query<{ status: string }>(`SELECT status FROM products WHERE id='${oldProduct}'`)).rows[0].status).toBe('inactive');
+  expect((await db.query<{ id: string }>("SELECT id FROM products WHERE barcode='SCAN-LACE'")).rows)
+    .toEqual([{ id: replacement }]);
   expect((await db.query<{ product_id: string; quantity: number }>(
     `SELECT product_id,quantity FROM inventory_movements WHERE notes='Whole-yard conversion ${operation}' ORDER BY quantity`)).rows)
     .toEqual([{ product_id: oldProduct, quantity: -5 }, { product_id: replacement, quantity: 10 }]);

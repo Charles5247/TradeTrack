@@ -46,7 +46,8 @@ async function announcement(request: NextRequest) {
   if ([merchantError, settingsError, tierError, privateError, purchaseError, productError, usedError, organizationError].some(Boolean)
     || (posterError && !['PGRST205', '42P01'].includes(posterError.code)) || monthlyError)
     return NextResponse.json({ error: 'Offer information is temporarily unavailable' }, { status: 503 });
-  if (privatePoster && monthlyOffer && !purchase && new Date(privatePoster.closes_at).getTime() > Date.now()) {
+  if (privatePoster && monthlyOffer && Number(monthlyOffer.monthly_price) === 45000
+    && !purchase && new Date(privatePoster.closes_at).getTime() > Date.now()) {
     return NextResponse.json({ available: true, kind: 'private', closesAt: privatePoster.closes_at,
       monthlyKobo: Math.round(Number(monthlyOffer.monthly_price) * 100),
       splitInitialKobo: privatePoster.split_initial_kobo, splitMonthlyKobo: privatePoster.split_monthly_kobo,
@@ -80,7 +81,8 @@ export async function GET(request: NextRequest) {
     { data: tiers, error: tierError }, { data: privateOffer, error: privateError },
     { data: purchase, error: purchaseError }, { count, error: productError },
     { count: used, error: usedError }, { data: organization, error: organizationError },
-    { data: customDeal, error: customError }, { data: privatePoster, error: posterError }] = await Promise.all([
+    { data: customDeal, error: customError }, { data: privatePoster, error: posterError },
+    { data: monthlyOffer, error: monthlyError }] = await Promise.all([
     db.from('merchants').select('state,custom_pricing').eq('organization_id', organizationId).order('created_at', { ascending: false }).limit(1).maybeSingle(),
     db.from('lifetime_offer_settings').select('closes_at,slot_cap').eq('id', true).single(),
     db.from('lifetime_offer_tiers').select('product_limit,cashier_limit,price_kobo,care_fee_kobo,ai_monthly_cap').order('product_limit'),
@@ -93,9 +95,11 @@ export async function GET(request: NextRequest) {
       .eq('organization_id', organizationId).eq('is_active', true).maybeSingle(),
     db.from('lifetime_private_posters').select('split_initial_kobo,split_monthly_kobo,split_product_limit,full_initial_kobo,full_instalments,full_product_limit,full_yearly_care_kobo,closes_at')
       .eq('organization_id', organizationId).eq('is_active', true).maybeSingle(),
+    db.from('private_subscription_offers').select('monthly_price').eq('organization_id', organizationId)
+      .eq('is_active', true).maybeSingle(),
   ]);
   if ([merchantError,settingsError,tierError,privateError,purchaseError,productError,usedError,organizationError,customError].some(Boolean)
-    || (posterError && !['PGRST205', '42P01'].includes(posterError.code)))
+    || (posterError && !['PGRST205', '42P01'].includes(posterError.code)) || monthlyError)
     return NextResponse.json({ error: 'Offer information is temporarily unavailable' }, { status: 503 });
   const state = normalizeOfferState(merchant?.state);
   if (purchase) {
@@ -116,7 +120,8 @@ export async function GET(request: NextRequest) {
     }
     return NextResponse.json({ available: false, purchase, instalments });
   }
-  if (privatePoster && new Date(privatePoster.closes_at).getTime() > Date.now())
+  if (privatePoster && monthlyOffer && Number(monthlyOffer.monthly_price) === 45000
+    && new Date(privatePoster.closes_at).getTime() > Date.now())
     return NextResponse.json({ available: false, privatePoster });
   if (!merchant?.state?.trim()) return NextResponse.json({ available: false, needsState: true });
   const { data: currentPlan } = organization?.subscription_plan_id

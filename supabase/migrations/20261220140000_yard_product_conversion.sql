@@ -138,13 +138,18 @@ BEGIN
   PERFORM pg_catalog.set_config('track.reason',
     'Whole-yard conversion ' || p_operation_id::text, true);
 
+  -- Move the scan code to the sellable SKU. Two matching products would make
+  -- online and offline barcode lookups ambiguous, even if one is inactive.
+  UPDATE public.products SET barcode = NULL WHERE id = p_old_product_id;
+
   INSERT INTO public.products
-    (organization_id, name, make, description, image_url, sku, selling_price,
+    (organization_id, name, make, description, image_url, sku, barcode, selling_price,
      cost_price, category_id, supplier_id, status, created_by, stock_unit,
      variant_size, variant_colour, model, units_per_pack)
   VALUES
     (source_product.organization_id, source_product.name, source_product.make,
      source_product.description, source_product.image_url, btrim(p_new_sku),
+     source_product.barcode,
      source_product.selling_price / 2, source_product.cost_price / 2,
      source_product.category_id, source_product.supplier_id, 'active', p_actor_id,
      'half-yard', source_product.variant_size, source_product.variant_colour,
