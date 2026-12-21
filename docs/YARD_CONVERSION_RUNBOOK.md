@@ -1,6 +1,6 @@
 # Convert an existing whole-yard product
 
-New products can use decimal yard quantities through the `half-yard` ledger unit. An existing `yard` product with sales or stock history must keep its original ID and unit so old receipts remain correct. Migration `20261220140000_yard_product_conversion.sql` adds a support-only, atomic replacement operation; it does not convert any merchant automatically.
+New products can use decimal yard quantities through the `half-yard` ledger unit. An existing `yard` product with sales or stock history must keep its original ID and unit so old receipts remain correct. Migration `20261220140000_yard_product_conversion.sql` adds an atomic replacement operation; it does not convert any merchant automatically. The business owner can start it from the existing product form after the migration is deployed.
 
 ## Before a merchant conversion
 
@@ -15,8 +15,8 @@ New products can use decimal yard quantities through the `half-yard` ledger unit
    ```
 
    Include **every** warehouse row, including zero rows. If there are none, use `[]`.
-6. Record the business owner's approval and reason. Use a fresh UUID as `p_operation_id`, then call `convert_yard_product_to_half_yard` with a service-role server client. The same operation ID can be retried only with the same source and snapshot. Do not call it from a browser or place the service key in a client.
-7. Confirm the old product is inactive, new stock in each warehouse is exactly twice the old whole-yard count, the new unit is `half-yard`, selling and cost prices are half, and old receipts still reference the old product. The barcode must resolve to the replacement SKU only. Verify the audit entry and inform each device to refresh its catalog before resuming sales.
+6. The business owner opens the whole-yard product and selects **Enable half-yard sales**. The app checks this device's queued changes, asks the owner to confirm every shop device has finished uploading, and calls the authenticated server route. That route checks the active owner and organization, reads current stock, then calls `convert_yard_product_to_half_yard` with a service-role server client. The same operation ID can be retried safely after a lost response. The service key never enters the browser. For assisted support conversion, record the owner's approval and reason and call the same RPC server-side.
+7. Confirm the old product is inactive, new stock in each warehouse is exactly twice the old whole-yard count, the new unit is `half-yard`, selling and cost prices are half, and old receipts still reference the old product. The barcode must resolve to the replacement SKU only. Verify the audit entry and inform each device to refresh its catalog before resuming sales. The converting device retires its cached source and downloads the replacement; if that download fails, it must reconnect and refresh before selling.
 
 The migration rejects subsequent writes to the retired product. A device that was offline and still holds an old sale or stock change will show a sync conflict; preserve that queue item and reconcile it explicitly against the old sale and replacement product. Never delete the queue blindly or re-run a sale. A later return of an old sale can similarly require a supervised compensating stock movement into the replacement SKU.
 
