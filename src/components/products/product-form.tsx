@@ -439,7 +439,10 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       const user = useAuthStore.getState().user;
       let catalogReady = false;
       if (user) {
-        try { await prepareOfflinePos(user); catalogReady = true; }
+        try {
+          await prepareOfflinePos(user);
+          catalogReady = Boolean(await db.get('products', result.replacementId));
+        }
         catch { /* The source is retired locally, but the replacement is not ready offline. */ }
       }
       if (catalogReady) toast.success('Yards are ready: sell 0.5, 1, 1.5 or any half-yard amount. Past sales are unchanged.');
