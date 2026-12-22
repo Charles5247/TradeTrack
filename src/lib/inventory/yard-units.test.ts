@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { displayStockQuantity, productSaveErrorMessage, productUnitChangeError, toStoredStockQuantity, visibleStockUnits } from './yard-units';
+import { displayStockQuantity, displayUnitPrice, productSaveErrorMessage, productUnitChangeError, toStoredStockQuantity, toStoredUnitPrice, visibleStockUnits } from './yard-units';
 
 describe('half-yard stock ledger', () => {
+  it('accepts per-yard prices only when each half has an exact kobo price', () => {
+    expect(toStoredUnitPrice('half-yard', 50000)).toBe(25000);
+    expect(displayUnitPrice('half-yard', 25000)).toBe(50000);
+    expect(toStoredUnitPrice('half-yard', 0.01)).toBeNull();
+    expect(toStoredUnitPrice('piece', 0.01)).toBe(0.01);
+  });
   it('round-trips exact half-yard amounts through integer stock units', () => {
     for (const yards of [0, 0.5, 1, 1.5, 3.5, 284.5]) {
       const stored = toStoredStockQuantity('half-yard', yards);
