@@ -144,6 +144,7 @@ function ProductsPageInner() {
   const canManageStock = user?.role === 'business_owner' || user?.role === 'admin';
   const [search, setSearch] = useState('');
   const [convertingYards, setConvertingYards] = useState(false);
+  const [yardFailures, setYardFailures] = useState<string[]>([]);
   const yardOperationIds = useRef(new Map<string, string>());
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [warehouseFilter, setWarehouseFilter] = useState('all');
@@ -188,6 +189,7 @@ function ProductsPageInner() {
       return toast.error('Finish pending uploads on this device before converting yards.');
     if (!window.confirm(`Enable half-yard sales for ${wholeYardProducts.length} yard products? Finish uploads on every shop device and pause yard sales first. Past sales remain unchanged.`)) return;
     setConvertingYards(true);
+    setYardFailures([]);
     let converted = 0;
     const failed: string[] = [];
     const replacements: string[] = [];
@@ -195,9 +197,16 @@ function ProductsPageInner() {
       const { data: { session } } = await createClient().auth.getSession();
       if (!session) throw new Error('Sign in again before converting yards.');
       for (const product of wholeYardProducts) {
-        const operationId = yardOperationIds.current.get(product.id) || crypto.randomUUID();
+        const operationKey = `trackasuwa:yard-conversion:${user.organization_id}:${product.id}`;
+        const operationId = yardOperationIds.current.get(product.id) || window.localStorage.getItem(operationKey) || crypto.randomUUID();
         yardOperationIds.current.set(product.id, operationId);
+        window.localStorage.setItem(operationKey, operationId);
         try {
+          // Retire this device's old catalog before the server write, including if the tab closes mid-flight.
+          const cached = await db.get('products', product.id);
+          if (cached) await db.put('products', { ...cached, status: 'inactive', barcode: null });
+          for (const row of (await db.getAll('inventory')).filter(row => row.product_id === product.id))
+            await db.put('inventory', { ...row, quantity: 0 });
           const response = await fetch('/api/products/convert-yards', {
             method: 'POST',
             headers: { 'content-type': 'application/json', authorization: `Bearer ${session.access_token}` },
@@ -207,16 +216,12 @@ function ProductsPageInner() {
           if (!response.ok || !result.replacementId) throw new Error(result.error || 'Conversion failed');
           converted++;
           replacements.push(result.replacementId);
-          const cached = await db.get('products', product.id);
-          if (cached) await db.put('products', { ...cached, status: 'inactive', barcode: null });
-          for (const row of (await db.getAll('inventory')).filter(row => row.product_id === product.id))
-            await db.put('inventory', { ...row, quantity: 0 });
         } catch (error) {
           failed.push(`${product.name}: ${error instanceof Error ? error.message : 'Conversion failed'}`);
         }
       }
+      try { await prepareOfflinePos(user); } catch { failed.push('This device could not refresh its offline catalog. Reconnect and refresh before selling.'); }
       if (converted) {
-        try { await prepareOfflinePos(user); } catch { failed.push('This device could not refresh its offline catalog. Reconnect and refresh before selling.'); }
         for (const id of replacements) if (!await db.get('products', id)) {
           failed.push('A converted product is not ready on this device. Reconnect and refresh before selling.');
           break;
@@ -224,7 +229,8 @@ function ProductsPageInner() {
         await queryClient.invalidateQueries({ queryKey: ['products'] });
         await queryClient.invalidateQueries({ queryKey: ['pos-products'] });
       }
-      if (failed.length) toast.error(`${converted} converted; ${failed.length} need attention. ${failed[0]}`);
+      setYardFailures(failed);
+      if (failed.length) toast.error(`${converted} converted; ${failed.length} need attention. See the list on Products.`);
       else toast.success(`${converted} yard products now accept 0.5-yard amounts.`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Could not convert yard products.');
@@ -372,6 +378,10 @@ function ProductsPageInner() {
       {canManageStock && <DuplicateCategoryMerge categories={categories} onMerged={async () => {
         await Promise.all([queryClient.invalidateQueries({ queryKey: ['categories'] }), queryClient.invalidateQueries({ queryKey: ['products'] })]);
       }} />}
+      {yardFailures.length > 0 && <div role="alert" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+        <p className="font-medium">Some yard products still need attention. Refresh this page before trying again.</p>
+        <ul className="mt-2 list-disc pl-5">{yardFailures.map((failure, index) => <li key={`${failure}-${index}`}>{failure}</li>)}</ul>
+      </div>}
       {/* Filters */}
       <Card>
         <CardContent className="p-4">
@@ -610,7 +620,7 @@ function ProductsPageInner() {
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <div><span className="tt-muted">{t.products.sku}:</span> <span className="font-medium tt-mono">{viewProduct.sku}</span></div>
                 <div><span className="tt-muted">{t.products.barcode}:</span> <span className="font-medium tt-mono">{viewProduct.barcode || '—'}</span></div>
-                <div><span className="tt-muted">{copy('Average buying cost')}:</span> <span className="font-medium tt-tabular">{formatUnitCost(viewProduct.cost_price)}</span></div>
+                <div><span className="tt-muted">{copy('Average buying cost')}:</span> <span className="font-medium tt-tabular">{formatUnitCost(viewProduct.cost_price * (viewProduct.stock_unit === 'half-yard' ? 2 : 1))}</span></div>
                 <div><span className="tt-muted">{t.products.selling_price}:</span> <span className="font-semibold tt-tabular" style={{ color: 'var(--c-success)' }}>{formatCurrency(viewProduct.selling_price * (viewProduct.stock_unit === 'half-yard' ? 2 : 1))}</span></div>
                 <div><span className="tt-muted">{t.products.margin}:</span> <span className="font-medium tt-tabular">
                   {viewProduct.selling_price > 0 ? Math.round(((viewProduct.selling_price - viewProduct.cost_price) / viewProduct.selling_price) * 100) : 0}%
