@@ -241,7 +241,7 @@ describe('NDPA owner delete after trial expiry & lifetime price-changes route', 
   });
 });
 
-describe('20261217120000_ai_copilot_scale_and_entitlement.sql (PGlite)', () => {
+describe('20261222140000_ai_copilot_scale_and_entitlement.sql (PGlite)', () => {
   let db: PGlite;
 
   async function rpc(name: string, args: unknown[] = [], uid = OWNER): Promise<unknown> {
@@ -425,7 +425,7 @@ describe('20261217120000_ai_copilot_scale_and_entitlement.sql (PGlite)', () => {
     await db.exec(readFileSync('supabase/migrations/20261204120000_business_expenses.sql', 'utf8'));
     await db.exec(readFileSync('supabase/migrations/20261204121000_sale_payment_breakdown.sql', 'utf8'));
     await db.exec(readFileSync('supabase/migrations/20261216120000_lifetime_founding_offer.sql', 'utf8'));
-    await db.exec(readFileSync('supabase/migrations/20261217120000_ai_copilot_scale_and_entitlement.sql', 'utf8'));
+    await db.exec(readFileSync('supabase/migrations/20261222140000_ai_copilot_scale_and_entitlement.sql', 'utf8'));
   }, 120_000);
 
   beforeEach(async () => {
