@@ -827,7 +827,7 @@ function POSPageInner() {
                     </p>
                     <div className="mt-1.5 flex min-w-0 flex-col items-start gap-1">
                       <span className="tt-mono tt-tabular max-w-full break-words text-[13px] sm:text-[15px] font-bold text-primary">
-                        {formatCurrency(product.selling_price)} / {product.stock_unit === 'half-yard' ? '0.5 yard' : <TranslatedText text={product.stock_unit || 'piece'} />}
+                        {formatCurrency(product.selling_price * (product.stock_unit === 'half-yard' ? 2 : 1))} / {product.stock_unit === 'half-yard' ? 'yard' : <TranslatedText text={product.stock_unit || 'piece'} />}
                       </span>
                       {product.available_quantity <= 5 ? (
                         <Badge variant="warning" className="max-w-full whitespace-normal text-[11px] py-0">
@@ -941,7 +941,7 @@ function POSPageInner() {
                     {productVariantLabel(item.product)}
                   </p>
                   <p className="tt-mono text-xs tt-muted">
-                    {formatCurrency(item.unit_price)} / {item.product.stock_unit === 'half-yard' ? '0.5 yard' : <TranslatedText text={item.product.stock_unit || 'piece'} />}
+                    {formatCurrency(item.unit_price * (item.product.stock_unit === 'half-yard' ? 2 : 1))} / {item.product.stock_unit === 'half-yard' ? 'yard' : <TranslatedText text={item.product.stock_unit || 'piece'} />}
                   </p>
                   {item.product.stock_unit === 'half-yard' ? <p className="text-xs text-muted-foreground">{displayStockQuantity(item.product.stock_unit, item.quantity)} yards</p> : item.product.stock_unit !== 'pack' && (item.product.units_per_pack ?? 1) > 1 && <p className="text-xs text-muted-foreground">{item.quantity} individual units · {item.product.units_per_pack} per pack</p>}
                 </div>

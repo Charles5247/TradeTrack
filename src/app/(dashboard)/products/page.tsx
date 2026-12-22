@@ -3,7 +3,7 @@ import { useCopy } from '@/i18n/text';
 import { productVariantLabel } from '@/lib/industries';
 
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Plus, Search, Edit, Trash2, Package, MoreHorizontal, Eye, AlertTriangle, SlidersHorizontal, Download } from 'lucide-react';
@@ -45,6 +45,9 @@ import { compareListRows, useListPreference, type ListSort, type ProductGroup } 
 import { getAllFromOfflineDB, saveToOfflineDB } from '@/lib/offline/db';
 import { isOffline } from '@/lib/utils/network';
 import { visibleWarehouseIds } from '@/lib/warehouses/staff-visibility';
+import { visibleYardProducts } from '@/lib/inventory/visible-yard-products';
+import { getDB } from '@/lib/offline/db';
+import { prepareOfflinePos } from '@/lib/offline/prepare-pos';
 
 type ProductStockRow = { id: string; warehouse_id: string; quantity: number; min_stock_level: number | null; warehouse: { name?: string } | null };
 type ProductWithStock = Product & { inventory?: ProductStockRow[]; category?: { name?: string } | null; supplier?: { name?: string } | null };
@@ -140,6 +143,8 @@ function ProductsPageInner() {
   const { user } = useAuthStore();
   const canManageStock = user?.role === 'business_owner' || user?.role === 'admin';
   const [search, setSearch] = useState('');
+  const [convertingYards, setConvertingYards] = useState(false);
+  const yardOperationIds = useRef(new Map<string, string>());
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [warehouseFilter, setWarehouseFilter] = useState('all');
   const preferenceKey = `trackasuwa:list:products:${user?.id || 'session'}`;
@@ -156,11 +161,75 @@ function ProductsPageInner() {
   const [adjustBatchNumber, setAdjustBatchNumber] = useState('');
   const [adjustReason, setAdjustReason] = useState('');
 
-  const { data: products = [], isLoading, error: pageError, refetch: retryPage } = useQuery({
+  const { data: allProducts = [], isLoading, error: pageError, refetch: retryPage } = useQuery({
     queryKey: ['products', user?.id, search, categoryFilter, warehouseFilter, sort],
     networkMode: 'always',
     queryFn: () => fetchProducts(user, search || undefined, categoryFilter, sort, warehouseFilter),
   });
+  const products = visibleYardProducts(allProducts);
+  const enableHalfYards = async () => {
+    if (!user || convertingYards) return;
+    if (isOffline()) return toast.error('Connect to convert yard products.');
+    const client = createClient();
+    const wholeYardProducts: Array<Pick<Product, 'id' | 'name'>> = [];
+    for (let start = 0; ; start += 500) {
+      const { data, error } = await client.from('products').select('id,name').eq('organization_id', user.organization_id)
+        .eq('stock_unit', 'yard').eq('status', 'active').order('id').range(start, start + 499);
+      if (error) return toast.error('Could not load all yard products. Try again.');
+      wholeYardProducts.push(...(data || []));
+      if (!data || data.length < 500) break;
+    }
+    if (!wholeYardProducts.length) return toast.info('All yard products already accept half-yard sales.');
+    const db = await getDB();
+    const queued = await db.getAll('sync_queue');
+    if (queued.some(item => item.status !== 'synced' && ((item.payload as Record<string, unknown>)?.organization_id === user.organization_id
+      || wholeYardProducts.some(product => product.id === (item.payload as Record<string, unknown>)?.product_id
+        || item.table_name === 'products' && item.record_id === product.id))))
+      return toast.error('Finish pending uploads on this device before converting yards.');
+    if (!window.confirm(`Enable half-yard sales for ${wholeYardProducts.length} yard products? Finish uploads on every shop device and pause yard sales first. Past sales remain unchanged.`)) return;
+    setConvertingYards(true);
+    let converted = 0;
+    const failed: string[] = [];
+    const replacements: string[] = [];
+    try {
+      const { data: { session } } = await createClient().auth.getSession();
+      if (!session) throw new Error('Sign in again before converting yards.');
+      for (const product of wholeYardProducts) {
+        const operationId = yardOperationIds.current.get(product.id) || crypto.randomUUID();
+        yardOperationIds.current.set(product.id, operationId);
+        try {
+          const response = await fetch('/api/products/convert-yards', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${session.access_token}` },
+            body: JSON.stringify({ productId: product.id, operationId, devicesSynced: true }),
+          });
+          const result: { error?: string; replacementId?: string } = await response.json();
+          if (!response.ok || !result.replacementId) throw new Error(result.error || 'Conversion failed');
+          converted++;
+          replacements.push(result.replacementId);
+          const cached = await db.get('products', product.id);
+          if (cached) await db.put('products', { ...cached, status: 'inactive', barcode: null });
+          for (const row of (await db.getAll('inventory')).filter(row => row.product_id === product.id))
+            await db.put('inventory', { ...row, quantity: 0 });
+        } catch (error) {
+          failed.push(`${product.name}: ${error instanceof Error ? error.message : 'Conversion failed'}`);
+        }
+      }
+      if (converted) {
+        try { await prepareOfflinePos(user); } catch { failed.push('This device could not refresh its offline catalog. Reconnect and refresh before selling.'); }
+        for (const id of replacements) if (!await db.get('products', id)) {
+          failed.push('A converted product is not ready on this device. Reconnect and refresh before selling.');
+          break;
+        }
+        await queryClient.invalidateQueries({ queryKey: ['products'] });
+        await queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      }
+      if (failed.length) toast.error(`${converted} converted; ${failed.length} need attention. ${failed[0]}`);
+      else toast.success(`${converted} yard products now accept 0.5-yard amounts.`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not convert yard products.');
+    } finally { setConvertingYards(false); }
+  };
 
   const { data: categories = [] } = useQuery({
     queryKey: ['categories'],
@@ -286,9 +355,12 @@ function ProductsPageInner() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="tt-page-title">{t.products.title}</h1>
-          <p className="tt-muted text-sm mt-1">{products.length} product types · {products.reduce((sum, product) => sum + totalStock(product), 0)} individual units in stock</p>
+          <p className="tt-muted text-sm mt-1">{products.length} product types · {products.reduce((sum, product) => sum + displayStockQuantity(product.stock_unit, totalStock(product)), 0)} selling units in stock</p>
         </div>
         {canManageStock && <div className="flex flex-wrap gap-2">
+          {user?.role === 'business_owner' && <Button variant="outline" disabled={convertingYards} onClick={() => void enableHalfYards()}>
+            {convertingYards ? 'Converting yards…' : 'Enable half-yard sales for all yards'}
+          </Button>}
           <Button asChild variant="outline"><a href="/api/products/export" onClick={event => { if (isOffline()) { event.preventDefault(); toast.error(copy('Connect to the internet to export the full product list.')); } }}><Download className="h-4 w-4" strokeWidth={1.75} />{copy('Export products CSV')}</a></Button>
           <Button onClick={() => { setEditProduct(null); setIsFormOpen(true); }}>
             <Plus className="h-4 w-4" strokeWidth={1.75} />
@@ -419,7 +491,7 @@ function ProductsPageInner() {
                     <TableCell>
                       <div>
                         <p className="font-medium">{productVariantLabel(product)}</p>
-                        <p className="text-xs text-muted-foreground">{copy(product.stock_unit || 'piece')}</p>
+                        <p className="text-xs text-muted-foreground">{displayStockUnit(product.stock_unit)}</p>
                         {product.make && (
                           <p className="text-xs tt-muted">{product.make}</p>
                         )}
@@ -437,11 +509,11 @@ function ProductsPageInner() {
                         <span className="tt-muted text-xs">—</span>
                       )}
                     </TableCell>
-                    <TableCell className="tt-tabular">{formatCurrency(product.cost_price)}</TableCell>
-                    <TableCell className="tt-tabular font-semibold">{formatCurrency(product.selling_price)}</TableCell>
+                    <TableCell className="tt-tabular">{formatCurrency(product.cost_price * (product.stock_unit === 'half-yard' ? 2 : 1))}</TableCell>
+                    <TableCell className="tt-tabular font-semibold">{formatCurrency(product.selling_price * (product.stock_unit === 'half-yard' ? 2 : 1))}</TableCell>
                     <TableCell>
                       <div className="flex items-center gap-2">
-                        <span className="font-semibold tabular-nums">{totalStock(product as ProductWithStock)}</span>
+                        <span className="font-semibold tabular-nums">{displayStockQuantity(product.stock_unit, totalStock(product as ProductWithStock))}</span>
                         {lowStock(product as ProductWithStock) && <Badge variant="warning" className="gap-1"><AlertTriangle className="h-3 w-3" />{t.inventory.low_stock}</Badge>}
                       </div>
                     </TableCell>
@@ -539,7 +611,7 @@ function ProductsPageInner() {
                 <div><span className="tt-muted">{t.products.sku}:</span> <span className="font-medium tt-mono">{viewProduct.sku}</span></div>
                 <div><span className="tt-muted">{t.products.barcode}:</span> <span className="font-medium tt-mono">{viewProduct.barcode || '—'}</span></div>
                 <div><span className="tt-muted">{copy('Average buying cost')}:</span> <span className="font-medium tt-tabular">{formatUnitCost(viewProduct.cost_price)}</span></div>
-                <div><span className="tt-muted">{t.products.selling_price}:</span> <span className="font-semibold tt-tabular" style={{ color: 'var(--c-success)' }}>{formatCurrency(viewProduct.selling_price)}</span></div>
+                <div><span className="tt-muted">{t.products.selling_price}:</span> <span className="font-semibold tt-tabular" style={{ color: 'var(--c-success)' }}>{formatCurrency(viewProduct.selling_price * (viewProduct.stock_unit === 'half-yard' ? 2 : 1))}</span></div>
                 <div><span className="tt-muted">{t.products.margin}:</span> <span className="font-medium tt-tabular">
                   {viewProduct.selling_price > 0 ? Math.round(((viewProduct.selling_price - viewProduct.cost_price) / viewProduct.selling_price) * 100) : 0}%
                 </span></div>

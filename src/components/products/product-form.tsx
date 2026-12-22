@@ -3,7 +3,7 @@ import { TranslatedText, useCopy } from '@/i18n/text';
 
 
 import { withTimeout, AUTH_CHECK_TIMEOUT_MS } from "@/lib/utils/timeout";
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { toast } from 'sonner';
@@ -26,10 +26,9 @@ import { industryProfile, type StockUnit } from '@/lib/industries';
 import { generateId } from '@/lib/utils/id';
 import { adjustProductStock } from '@/lib/inventory/adjust-stock';
 import { receiveStockAtCost } from '@/lib/inventory/receive-stock';
-import { displayStockQuantity, productSaveErrorMessage, productUnitChangeError, toStoredStockQuantity, visibleStockUnits } from '@/lib/inventory/yard-units';
+import { displayStockQuantity, displayUnitPrice, productSaveErrorMessage, productUnitChangeError, toStoredStockQuantity, toStoredUnitPrice, visibleStockUnits } from '@/lib/inventory/yard-units';
 import { addToSyncQueue, getAllFromOfflineDB, getDB, saveToOfflineDB } from '@/lib/offline/db';
 import { isOffline } from '@/lib/utils/network';
-import { prepareOfflinePos } from '@/lib/offline/prepare-pos';
 import { useAuthStore } from '@/store';
 
 type ProductFormData = z.infer<typeof productSchema>;
@@ -58,8 +57,6 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
   const [cachedMatch, setCachedMatch] = useState(false);
   const product = scannedProduct ?? initialProduct;
   const [isLoading, setIsLoading] = useState(false);
-  const [isConverting, setIsConverting] = useState(false);
-  const conversionOperationId = useRef<string | null>(null);
   const [quantity, setQuantity] = useState('0');
   const [warehouseId, setWarehouseId] = useState('');
   const [warehouses, setWarehouses] = useState<Array<{ id: string; name: string }>>([]);
@@ -124,8 +121,8 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       sku: product?.sku || '',
       units_per_pack: product?.units_per_pack || 1,
       barcode: product?.barcode || '',
-      selling_price: product?.selling_price || 0,
-      cost_price: product?.cost_price || 0,
+      selling_price: displayUnitPrice(product?.stock_unit, product?.selling_price || 0),
+      cost_price: displayUnitPrice(product?.stock_unit, product?.cost_price || 0),
       category_id: product?.category_id || null,
       status: (product?.status as ProductFormData['status']) || 'active',
     },
@@ -186,6 +183,12 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
     if (unitChangeError) return toast.error(unitChangeError);
     setIsLoading(true);
     try {
+      const unitCost = toStoredUnitPrice(data.stock_unit, data.cost_price);
+      const unitSellingPrice = toStoredUnitPrice(data.stock_unit, data.selling_price);
+      if (unitCost === null || unitSellingPrice === null)
+        throw new Error(data.stock_unit === 'half-yard'
+          ? 'The per-yard price must divide exactly into two half-yard prices in kobo.'
+          : 'Enter a valid price in naira and kobo.');
       const openingQuantity = toStoredStockQuantity(data.stock_unit, Number(quantity));
       if (openingQuantity === null) throw new Error(data.stock_unit === 'half-yard' ? 'Enter a whole or half yard, such as 1, 1.5 or 3.5.' : 'Enter a valid whole-number quantity.');
       const stockRow = stockRows.find(row => row.warehouse_id === warehouseId);
@@ -267,8 +270,8 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         sku: data.sku?.trim() || product?.sku || automaticProductCode(id),
         units_per_pack: data.units_per_pack,
         barcode: data.barcode || null,
-        selling_price: data.selling_price,
-        cost_price: receivingExistingStock ? product!.cost_price : data.cost_price,
+        selling_price: unitSellingPrice,
+        cost_price: receivingExistingStock ? product!.cost_price : unitCost,
         category_id: data.category_id || null,
         supplier_id: product?.supplier_id || null,
         status: data.status,
@@ -304,7 +307,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         }
         if (stockChange && warehouseId) {
           if (receivingExistingStock) await receiveStockAtCost({ organization_id: orgId, product_id: id,
-            warehouse_id: warehouseId, quantity: stockChange, unit_cost: data.cost_price,
+            warehouse_id: warehouseId, quantity: stockChange, unit_cost: unitCost,
             notes: 'Stock received from product form' }, { forceOffline: true });
           else await adjustProductStock({ organization_id: orgId, user_id: user.id, product_id: id,
             warehouse_id: warehouseId, inventory_id: stockRow?.id, current_quantity: stockRow?.quantity ?? 0,
@@ -328,7 +331,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         if (error) throw error;
 
         if (stockChange > 0) await receiveStockAtCost({ organization_id: orgId, product_id: product.id,
-          warehouse_id: warehouseId, quantity: stockChange, unit_cost: data.cost_price,
+          warehouse_id: warehouseId, quantity: stockChange, unit_cost: unitCost,
           notes: 'Stock received from product form' });
         else if (stockChange < 0) await adjustProductStock({ organization_id: orgId, user_id: user.id, product_id: product.id,
           warehouse_id: warehouseId, inventory_id: stockRow?.id, current_quantity: stockRow?.quantity ?? 0,
@@ -348,7 +351,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
           },
           new_values: {
             name: data.name,
-            selling_price: data.selling_price,
+            selling_price: unitSellingPrice,
             status: data.status,
             image_url: imageUrl,
           },
@@ -401,61 +404,6 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
     }
   };
 
-  const convertExistingYards = async () => {
-    if (!product?.id || product.stock_unit !== 'yard' || isConverting) return;
-    if (isOffline()) return toast.error('Reconnect before converting this product.');
-    let converted = false;
-    try {
-      const db = await getDB();
-      const queued = await db.getAll('sync_queue');
-      const orgId = organization?.id || useAuthStore.getState().user?.organization_id;
-      if (queued.some(item => {
-        if (item.status === 'synced') return false;
-        const payload = item.payload as Record<string, unknown>;
-        return payload?.organization_id === orgId || payload?.product_id === product.id
-          || item.table_name === 'products' && item.record_id === product.id;
-      }))
-        throw new Error('This device still has uploads to finish. Sync them before converting yards.');
-      if (!window.confirm(`Convert remaining stock of ${product.name} for half-yard sales? Every shop device must finish its uploads first. The old sales stay unchanged; this product will be replaced with a new SKU. Its price and cost per 0.5 yard will be half the current per-yard amounts.`)) return;
-      setIsConverting(true);
-      const client = createClient();
-      const { data: { session } } = await client.auth.getSession();
-      if (!session) throw new Error('Sign in again before converting this product.');
-      conversionOperationId.current ??= crypto.randomUUID();
-      const response = await fetch('/api/products/convert-yards', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${session.access_token}` },
-        body: JSON.stringify({ productId: product.id, operationId: conversionOperationId.current, devicesSynced: true }),
-      });
-      const result: { error?: string; replacementId?: string } = await response.json();
-      if (!response.ok || !result.replacementId) throw new Error(result.error || 'Could not convert this product.');
-      converted = true;
-      // Retire stale local source stock before permitting another offline sale.
-      const cachedSource = await db.get('products', product.id);
-      if (cachedSource) await db.put('products', { ...cachedSource, status: 'inactive', barcode: null });
-      const cachedInventory = await db.getAll('inventory');
-      for (const row of cachedInventory.filter(row => row.product_id === product.id))
-        await db.put('inventory', { ...row, quantity: 0 });
-      const user = useAuthStore.getState().user;
-      let catalogReady = false;
-      if (user) {
-        try {
-          await prepareOfflinePos(user);
-          catalogReady = Boolean(await db.get('products', result.replacementId));
-        }
-        catch { /* The source is retired locally, but the replacement is not ready offline. */ }
-      }
-      if (catalogReady) toast.success('Yards are ready: sell 0.5, 1, 1.5 or any half-yard amount. Past sales are unchanged.');
-      else toast.error('Stock was converted, but this device could not download the replacement. Reconnect and refresh before selling.');
-      onSuccess();
-    } catch (error) {
-      toast.error(converted ? 'Stock was converted, but this device could not refresh. Reconnect and refresh Products before selling.'
-        : error instanceof Error ? error.message : 'Could not convert this product.');
-    } finally {
-      setIsConverting(false);
-    }
-  };
-
   return (
     <form onSubmit={handleSubmit(onSubmit as Parameters<typeof handleSubmit>[0])} className="space-y-4">
       {/* Image Upload */}
@@ -470,7 +418,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
             setScannedProduct(match);
             setCachedMatch(cached);
             setImageUrl(match.image_url ?? null);
-            reset({ stock_unit:(match.stock_unit as StockUnit)||'piece',variant_size:match.variant_size||'',variant_colour:match.variant_colour||'',model:match.model||'',name: match.name, make: match.make || '', description: match.description || '', sku: match.sku, units_per_pack:match.units_per_pack||1, barcode: match.barcode || '', selling_price: match.selling_price, cost_price: match.cost_price, category_id: match.category_id || null, status: match.status as ProductFormData['status'] });
+            reset({ stock_unit:(match.stock_unit as StockUnit)||'piece',variant_size:match.variant_size||'',variant_colour:match.variant_colour||'',model:match.model||'',name: match.name, make: match.make || '', description: match.description || '', sku: match.sku, units_per_pack:match.units_per_pack||1, barcode: match.barcode || '', selling_price: displayUnitPrice(match.stock_unit, match.selling_price), cost_price: displayUnitPrice(match.stock_unit, match.cost_price), category_id: match.category_id || null, status: match.status as ProductFormData['status'] });
           }}
           onCodeSelected={code => setValue('barcode', code, { shouldDirty: true })}
         />
@@ -502,16 +450,9 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         <p className="text-xs text-muted-foreground">{watch('stock_unit') === 'half-yard'
           ? 'Enter yards as 0.5, 1, 1.5, 2 and so on.'
           : copy('Stock quantities and prices use this unit. Use whole units; use g, mL or cm for smaller quantities.')}</p>
-        {watch('stock_unit') === 'half-yard' && <p className="text-xs text-muted-foreground">Enter stock as 0.5, 1, 1.5 yards and so on. Enter buying and selling prices for each 0.5 yard. For example, if 1 yard is ₦2,000, enter ₦1,000 as the selling price.</p>}
+        {watch('stock_unit') === 'half-yard' && <p className="text-xs text-muted-foreground">Enter stock as 0.5, 1, 1.5 yards and so on. Enter buying and selling prices per full yard.</p>}
         <p className="text-xs text-muted-foreground">{copy('Create a separate SKU for every size, colour, model or pack size you stock.')}</p>
       </div>
-      {product?.stock_unit === 'yard' && <div role="note" className="space-y-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
-        <p>This product was recorded in whole yards. To sell 0.5, 1 or 1.5 yards, finish pending uploads on every shop device, then convert its remaining stock. Past sales stay unchanged.</p>
-        {useAuthStore.getState().user?.role === 'business_owner' && <Button type="button" variant="outline" disabled={isConverting || isLoading || cachedMatch} onClick={() => void convertExistingYards()}>
-          {isConverting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Enable half-yard sales
-        </Button>}
-        <p className="text-xs">After conversion, refresh Products on every device before selling this item.</p>
-      </div>}
       {showMore && (workflow.variant || product?.variant_size || product?.variant_colour) && <div className="grid grid-cols-2 gap-4">
         <div><Label htmlFor="variant_size">{copy('Size')}</Label><Input id="variant_size" {...register('variant_size')} maxLength={60}/></div>
         <div><Label htmlFor="variant_colour">{copy('Colour')}</Label><Input id="variant_colour" {...register('variant_colour')} maxLength={60}/></div>

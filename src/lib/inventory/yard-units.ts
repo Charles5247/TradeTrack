@@ -12,6 +12,17 @@ export function displayStockUnit(stockUnit: string | null | undefined): string {
   return stockUnit === 'half-yard' ? 'yards' : stockUnit || 'piece';
 }
 
+export function displayUnitPrice(stockUnit: string | null | undefined, storedPrice: number): number {
+  return stockUnit === 'half-yard' ? storedPrice * 2 : storedPrice;
+}
+
+export function toStoredUnitPrice(stockUnit: string | null | undefined, displayedPrice: number): number | null {
+  const kobo = Math.round(displayedPrice * 100);
+  if (!Number.isSafeInteger(kobo) || displayedPrice < 0 || Math.abs(kobo - displayedPrice * 100) > 0.000001
+    || (stockUnit === 'half-yard' && kobo % 2 !== 0)) return null;
+  return kobo / (stockUnit === 'half-yard' ? 2 : 1) / 100;
+}
+
 /** Both ledger representations are labelled Yards; expose only one per product. */
 export function visibleStockUnits(units: readonly string[], currentUnit: string): string[] {
   const yardUnit = currentUnit === 'yard' ? 'yard' : 'half-yard';
