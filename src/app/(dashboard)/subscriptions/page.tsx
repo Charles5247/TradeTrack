@@ -600,7 +600,7 @@ export default function SubscriptionsPage() {
 
   return (
     <div className="space-y-6">
-      <PaymentReturn />
+      <PaymentReturn organizationId={data?.orgId} />
       <Dialog open={Boolean(checkoutPlan)} onOpenChange={(open) => { if (!open && !upgradeMutation.isPending) setCheckoutPlan(null); }}>
         <DialogContent>
           <DialogHeader><DialogTitle>{copy('Confirm subscription payment')}</DialogTitle>

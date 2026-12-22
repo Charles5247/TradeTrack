@@ -12,7 +12,9 @@ describe('lifetime offer contract', () => {
     expect(normalizeOfferState('Lagos')).toBeNull();
   });
   it('selects the first tier that fits product types, not quantities', () => {
-    expect(selectLifetimeTier(tiers, 100)).toBeNull();
+    expect(selectLifetimeTier(tiers, 0)?.product_limit).toBe(300);
+    expect(selectLifetimeTier(tiers, 1)?.product_limit).toBe(300);
+    expect(selectLifetimeTier(tiers, 100)?.product_limit).toBe(300);
     expect(selectLifetimeTier(tiers, 101)?.product_limit).toBe(300);
     expect(selectLifetimeTier(tiers, 301)?.product_limit).toBe(500);
     expect(selectLifetimeTier(tiers, 5001)).toBeNull();

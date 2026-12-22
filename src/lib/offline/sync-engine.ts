@@ -179,6 +179,10 @@ class SyncEngine {
         const failed = await queue.getAllFromIndex("sync_queue", "by-status", "failed") as SyncQueueRecord[];
         for (const entry of failed) {
           if (entry.stock_sync?.review_reason) continue;
+          // The image bytes are gone from this device. A forced retry cannot
+          // recreate them; the merchant must choose the photo again.
+          if (entry.table_name === "product_images"
+            && /Offline product photo is missing from this device/.test(entry.error || "")) continue;
           await queue.put("sync_queue", { ...entry, status: "pending", retry_count: 0 });
         }
       } else {
@@ -210,6 +214,8 @@ class SyncEngine {
       const remaining = await getPendingSyncItems();
       const failed = await (await getDB()).getAllFromIndex("sync_queue", "by-status", "failed") as SyncQueueRecord[];
       const rejected = failed.find((entry) => entry.error) ?? remaining.find((entry) => entry.error);
+      const photoProductId = rejected?.table_name === "product_images" ? String(rejected.payload.product_id || "") : "";
+      const photoProduct = photoProductId ? await (await getDB()).get("products", photoProductId) : null;
       const needsStockCheck = remaining.some((entry) => entry.stock_sync?.review_reason);
       this.setState({
         status: needsStockCheck || rejected ? "error" : "idle",
@@ -217,7 +223,9 @@ class SyncEngine {
         pendingCount: remaining.length + failed.length,
         error: needsStockCheck
           ? "This stock update needs a quick check. Open Vendors for details."
-          : rejected ? `Queued ${rejected.table_name} record ${rejected.record_id} has not uploaded: ${rejected.error}` : null,
+          : rejected?.table_name === "product_images"
+            ? `Photo for ${photoProduct?.name || `product ${photoProductId || rejected.record_id}`} has not uploaded: ${rejected.error}`
+            : rejected ? `Queued ${rejected.table_name} record ${rejected.record_id} has not uploaded: ${rejected.error}` : null,
       });
     } catch (err) {
       // A bare "Failed to fetch" TypeError means the request never even
@@ -236,6 +244,7 @@ class SyncEngine {
         isAuthRetryableFetchError(err) ||
         (err instanceof TypeError &&
           /fetch|network|load failed/i.test(err.message)) ||
+        (err instanceof Error && /failed to fetch|network request failed|load failed/i.test(err.message)) ||
         (err instanceof Error && err.message === SYNC_AUTH_TIMEOUT);
       if (isNetworkFailure) {
         // Keep automatic retries enabled: an unreachable endpoint does not

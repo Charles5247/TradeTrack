@@ -5,7 +5,7 @@ vi.mock('@/lib/ai/provider', () => ({ getAIProvider: mock.provider }));
 vi.mock('@/lib/ai/local-price', () => ({ isLocalPriceSearchEnabled: () => false }));
 vi.mock('@/lib/ai/delivery', () => ({ deliveryAdapter: mock.adapter }));
 import { GET, POST } from '@/app/api/ai/route';
-import { PLAN_ORDER } from '../entitlement';
+import { PLAN_ORDER, THRIVE_WELL_PIONEER_ORG_ID } from '../entitlement';
 import { scrubStockIntakePii } from '@/lib/ai/pii-scrub';
 import { prepareStockSpreadsheet } from '@/lib/ai/stock-spreadsheet';
 import { readStockIntakeSpreadsheet } from '@/lib/imports/stock-intake-file';
@@ -26,6 +26,17 @@ it('enforces server entitlement on reads and every action', async () => {
     expect((await POST(request({ action, confirm: true }))).status).toBe(403);
   }
   expect(mock.from).not.toHaveBeenCalled(); expect(mock.provider).not.toHaveBeenCalled();
+});
+it('permits the active Thrive-Well owner pioneer exception without changing plan', async () => {
+  mock.rpc.mockImplementation(async (name: string) => ({
+    data: name === 'verify_business_subscription'
+      ? { active: true, organization_id: THRIVE_WELL_PIONEER_ORG_ID, plan_id: PLAN_ORDER[1], server_time: '2026-09-01' }
+      : 'job-1',
+    error: null,
+  }));
+  mock.from.mockReturnValue({ select: () => ({ eq: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }) }) });
+  mock.provider.mockReturnValue({ name: 'mock', stub: true });
+  expect((await GET(getRequest())).status).toBe(200);
 });
 it('requires a business owner for every assistant request', async () => {
   await GET(getRequest());

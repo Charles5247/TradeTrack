@@ -40,17 +40,27 @@ async function mount() {
   return { host, root, cleanup: async () => { await act(async () => root.unmount()); host.remove(); } };
 }
 
-it('shows Kaduna terms to cashier without a checkout action, once per session', async () => {
+it('shows Kaduna terms to cashier without a checkout action on each app load', async () => {
   const first = await mount();
   expect(first.host.textContent).toContain('Smarter shop. Pay small small.');
   expect(first.host.textContent).toContain('4 × ₦25,000');
   expect(first.host.textContent).toContain('Ask your business owner');
+  expect(first.host.textContent).toContain('11 January 2027');
   expect(first.host.querySelector('a[href="/subscriptions"]')).toBeNull();
   await first.cleanup();
   const second = await mount();
-  expect(second.host.querySelector('[role="dialog"]')).toBeNull();
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(second.host.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
   await second.cleanup();
+});
+
+it('offers a lifetime tier even to a shop with one product', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true,
+    json: async () => ({ ...available, productCount: 1 }) }));
+  const view = await mount();
+  expect(view.host.textContent).toContain('101–300');
+  expect(view.host.textContent).toContain('Smallest fit today');
+  await view.cleanup();
 });
 
 it('shows the owner a billing link and hides unavailable offers', async () => {
@@ -63,6 +73,24 @@ it('shows the owner a billing link and hides unavailable offers', async () => {
   const second = await mount();
   expect(second.host.querySelector('[role="dialog"]')).toBeNull();
   await second.cleanup();
+});
+
+it('shows a private offer only with its server-provided prices and no checkout action', async () => {
+  state.user.role = 'business_owner';
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+    available: true, kind: 'private', closesAt: '2027-01-12T00:00:00+01:00',
+    monthlyKobo: 4500000, splitInitialKobo: 20000000, splitMonthlyKobo: 2000000,
+    splitProductLimit: 500, fullInitialKobo: 120000000, fullInstalments: 4,
+    fullProductLimit: 1500, fullYearlyCareKobo: 6000000,
+  }) }));
+  const view = await mount();
+  expect(view.host.textContent).toContain('Your Founding Merchant Offer');
+  expect(view.host.textContent).toContain('Stay Monthly');
+  expect(view.host.textContent).toContain('Split Plan');
+  expect(view.host.textContent).toContain('Full Lifetime');
+  expect(view.host.querySelector('a[href="/subscriptions"]')).toBeNull();
+  expect(view.host.querySelector('a[href^="mailto:"]')).not.toBeNull();
+  await view.cleanup();
 });
 
 it('does not fetch during checkout or for a platform owner', async () => {

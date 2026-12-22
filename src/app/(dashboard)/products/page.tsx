@@ -3,7 +3,7 @@ import { useCopy } from '@/i18n/text';
 import { productVariantLabel } from '@/lib/industries';
 
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Plus, Search, Edit, Trash2, Package, MoreHorizontal, Eye, AlertTriangle, SlidersHorizontal, Download } from 'lucide-react';
@@ -32,25 +32,31 @@ import { formatCurrency, formatDate, getAppCurrency } from '@/lib/utils/format';
 import type { Product } from '@/types';
 import { ProductForm } from '@/components/products/product-form';
 import { OfflineProductImage } from '@/components/products/offline-product-image';
+import { activeCategories, DuplicateCategoryMerge } from '@/components/products/duplicate-category-merge';
 import { useI18n } from '@/i18n';
 import { useAuthStore } from '@/store';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { adjustProductStock } from '@/lib/inventory/adjust-stock';
 import { receiveStockAtCost } from '@/lib/inventory/receive-stock';
+import { displayStockQuantity, displayStockUnit, toStoredStockQuantity } from '@/lib/inventory/yard-units';
 import type { Warehouse } from '@/types';
 import { compareListRows, useListPreference, type ListSort, type ProductGroup } from '@/lib/lists/preferences';
 import { getAllFromOfflineDB, saveToOfflineDB } from '@/lib/offline/db';
 import { isOffline } from '@/lib/utils/network';
 import { visibleWarehouseIds } from '@/lib/warehouses/staff-visibility';
+import { visibleYardProducts } from '@/lib/inventory/visible-yard-products';
+import { getDB } from '@/lib/offline/db';
+import { prepareOfflinePos } from '@/lib/offline/prepare-pos';
 
 type ProductStockRow = { id: string; warehouse_id: string; quantity: number; min_stock_level: number | null; warehouse: { name?: string } | null };
 type ProductWithStock = Product & { inventory?: ProductStockRow[]; category?: { name?: string } | null; supplier?: { name?: string } | null };
 const formatUnitCost = (value: number) => new Intl.NumberFormat('en-NG', { style: 'currency', currency: getAppCurrency(), minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
 
-async function fetchProducts(user: { id: string; organization_id?: string | null; role: string } | null, search?: string, categoryId?: string, sort: ListSort = 'az') {
+async function fetchProducts(user: { id: string; organization_id?: string | null; role: string } | null, search?: string, categoryId?: string, sort: ListSort = 'az', warehouseId = 'all') {
   const visibleIds = await visibleWarehouseIds(user);
   if (visibleIds?.size === 0) return [];
+  if (warehouseId !== 'all' && visibleIds && !visibleIds.has(warehouseId)) return [];
   const cached = async () => {
     const [products, inventory, warehouses] = await Promise.all([
       getAllFromOfflineDB<ProductWithStock>('products'),
@@ -59,8 +65,8 @@ async function fetchProducts(user: { id: string; organization_id?: string | null
     ]);
     const term = search?.toLowerCase();
     return products.filter(p => (!term || [p.name, p.sku, p.barcode].some(value => value?.toLowerCase().includes(term))) && (!categoryId || categoryId === 'all' || p.category_id === categoryId))
-      .map(p => ({ ...p, inventory: inventory.filter(row => row.product_id === p.id && (!visibleIds || visibleIds.has(row.warehouse_id))).map(row => ({ ...row, warehouse: { name: warehouses.find(w => w.id === row.warehouse_id)?.name || '' } })) }))
-      .filter(p => !visibleIds || p.inventory.length > 0)
+      .map(p => ({ ...p, inventory: inventory.filter(row => row.product_id === p.id && (!visibleIds || visibleIds.has(row.warehouse_id)) && (warehouseId === 'all' || row.warehouse_id === warehouseId)).map(row => ({ ...row, warehouse: { name: warehouses.find(w => w.id === row.warehouse_id)?.name || '' } })) }))
+      .filter(p => warehouseId !== 'all' ? p.inventory.length > 0 : !visibleIds || p.inventory.length > 0)
       .sort((a, b) => sort === 'newest' ? String(b.created_at).localeCompare(String(a.created_at)) : sort === 'oldest' ? String(a.created_at).localeCompare(String(b.created_at)) : (sort === 'za' ? -1 : 1) * a.name.localeCompare(b.name));
   };
   if (isOffline()) return cached();
@@ -71,7 +77,7 @@ async function fetchProducts(user: { id: string; organization_id?: string | null
   for (let start = 0; ; start += pageSize) {
     let query = supabase
       .from('products')
-      .select(`*, category:categories(name), supplier:suppliers(name), inventory${visibleIds ? '!inner' : ''}(id,warehouse_id,quantity,min_stock_level,warehouse:warehouses(name))`)
+      .select(`*, category:categories(name), supplier:suppliers(name), inventory${visibleIds || warehouseId !== 'all' ? '!inner' : ''}(id,warehouse_id,quantity,min_stock_level,warehouse:warehouses(name))`)
       .order(sort === 'newest' || sort === 'oldest' ? 'created_at' : 'name', { ascending: sort === 'az' || sort === 'oldest' })
       .order('id', { ascending: sort !== 'newest' })
       .range(start, start + pageSize - 1);
@@ -82,7 +88,8 @@ async function fetchProducts(user: { id: string; organization_id?: string | null
     if (categoryId && categoryId !== 'all') {
       query = query.eq('category_id', categoryId);
     }
-    if (visibleIds) query = query.in('inventory.warehouse_id', [...visibleIds]);
+    if (warehouseId !== 'all') query = query.eq('inventory.warehouse_id', warehouseId);
+    else if (visibleIds) query = query.in('inventory.warehouse_id', [...visibleIds]);
 
     const { data, error } = await query;
     if (error) throw error;
@@ -136,7 +143,11 @@ function ProductsPageInner() {
   const { user } = useAuthStore();
   const canManageStock = user?.role === 'business_owner' || user?.role === 'admin';
   const [search, setSearch] = useState('');
+  const [convertingYards, setConvertingYards] = useState(false);
+  const [yardFailures, setYardFailures] = useState<string[]>([]);
+  const yardOperationIds = useRef(new Map<string, string>());
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [warehouseFilter, setWarehouseFilter] = useState('all');
   const preferenceKey = `trackasuwa:list:products:${user?.id || 'session'}`;
   const [sort, setSort] = useListPreference<ListSort>(`${preferenceKey}:sort`, 'az');
   const [groupBy, setGroupBy] = useListPreference<ProductGroup>(`${preferenceKey}:group`, 'none');
@@ -151,16 +162,86 @@ function ProductsPageInner() {
   const [adjustBatchNumber, setAdjustBatchNumber] = useState('');
   const [adjustReason, setAdjustReason] = useState('');
 
-  const { data: products = [], isLoading, error: pageError, refetch: retryPage } = useQuery({
-    queryKey: ['products', user?.id, search, categoryFilter, sort],
+  const { data: allProducts = [], isLoading, error: pageError, refetch: retryPage } = useQuery({
+    queryKey: ['products', user?.id, search, categoryFilter, warehouseFilter, sort],
     networkMode: 'always',
-    queryFn: () => fetchProducts(user, search || undefined, categoryFilter, sort),
+    queryFn: () => fetchProducts(user, search || undefined, categoryFilter, sort, warehouseFilter),
   });
+  const products = visibleYardProducts(allProducts);
+  const enableHalfYards = async () => {
+    if (!user || convertingYards) return;
+    if (isOffline()) return toast.error('Connect to convert yard products.');
+    const client = createClient();
+    const wholeYardProducts: Array<Pick<Product, 'id' | 'name'>> = [];
+    for (let start = 0; ; start += 500) {
+      const { data, error } = await client.from('products').select('id,name').eq('organization_id', user.organization_id)
+        .eq('stock_unit', 'yard').eq('status', 'active').order('id').range(start, start + 499);
+      if (error) return toast.error('Could not load all yard products. Try again.');
+      wholeYardProducts.push(...(data || []));
+      if (!data || data.length < 500) break;
+    }
+    if (!wholeYardProducts.length) return toast.info('All yard products already accept half-yard sales.');
+    const db = await getDB();
+    const queued = await db.getAll('sync_queue');
+    if (queued.some(item => item.status !== 'synced' && ((item.payload as Record<string, unknown>)?.organization_id === user.organization_id
+      || wholeYardProducts.some(product => product.id === (item.payload as Record<string, unknown>)?.product_id
+        || item.table_name === 'products' && item.record_id === product.id))))
+      return toast.error('Finish pending uploads on this device before converting yards.');
+    if (!window.confirm(`Enable half-yard sales for ${wholeYardProducts.length} yard products? Finish uploads on every shop device and pause yard sales first. Past sales remain unchanged.`)) return;
+    setConvertingYards(true);
+    setYardFailures([]);
+    let converted = 0;
+    const failed: string[] = [];
+    const replacements: string[] = [];
+    try {
+      const { data: { session } } = await createClient().auth.getSession();
+      if (!session) throw new Error('Sign in again before converting yards.');
+      for (const product of wholeYardProducts) {
+        const operationKey = `trackasuwa:yard-conversion:${user.organization_id}:${product.id}`;
+        const operationId = yardOperationIds.current.get(product.id) || window.localStorage.getItem(operationKey) || crypto.randomUUID();
+        yardOperationIds.current.set(product.id, operationId);
+        window.localStorage.setItem(operationKey, operationId);
+        try {
+          // Retire this device's old catalog before the server write, including if the tab closes mid-flight.
+          const cached = await db.get('products', product.id);
+          if (cached) await db.put('products', { ...cached, status: 'inactive', barcode: null });
+          for (const row of (await db.getAll('inventory')).filter(row => row.product_id === product.id))
+            await db.put('inventory', { ...row, quantity: 0 });
+          const response = await fetch('/api/products/convert-yards', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${session.access_token}` },
+            body: JSON.stringify({ productId: product.id, operationId, devicesSynced: true }),
+          });
+          const result: { error?: string; replacementId?: string } = await response.json();
+          if (!response.ok || !result.replacementId) throw new Error(result.error || 'Conversion failed');
+          converted++;
+          replacements.push(result.replacementId);
+        } catch (error) {
+          failed.push(`${product.name}: ${error instanceof Error ? error.message : 'Conversion failed'}`);
+        }
+      }
+      try { await prepareOfflinePos(user); } catch { failed.push('This device could not refresh its offline catalog. Reconnect and refresh before selling.'); }
+      if (converted) {
+        for (const id of replacements) if (!await db.get('products', id)) {
+          failed.push('A converted product is not ready on this device. Reconnect and refresh before selling.');
+          break;
+        }
+        await queryClient.invalidateQueries({ queryKey: ['products'] });
+        await queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      }
+      setYardFailures(failed);
+      if (failed.length) toast.error(`${converted} converted; ${failed.length} need attention. See the list on Products.`);
+      else toast.success(`${converted} yard products now accept 0.5-yard amounts.`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not convert yard products.');
+    } finally { setConvertingYards(false); }
+  };
 
   const { data: categories = [] } = useQuery({
     queryKey: ['categories'],
     queryFn: fetchCategories,
   });
+  const visibleCategories = activeCategories(categories);
   const { data: warehouses = [] } = useQuery({
     queryKey: ['warehouses'],
     networkMode: 'always',
@@ -202,7 +283,7 @@ function ProductsPageInner() {
   const openAdjustment = (product: ProductWithStock) => {
     setAdjustProduct(product);
     setAdjustWarehouse(stockRows(product)[0]?.warehouse_id || warehouses[0]?.id || '');
-    setAdjustQuantity(String(stockRows(product)[0]?.quantity ?? 0)); setAdjustReason('Quantity updated from product page');
+    setAdjustQuantity(String(displayStockQuantity(product.stock_unit, stockRows(product)[0]?.quantity ?? 0))); setAdjustReason('Quantity updated from product page');
     setAdjustBuyingCost('');
     setAdjustExpiryDate('');
     setAdjustBatchNumber('');
@@ -228,8 +309,8 @@ function ProductsPageInner() {
   });
   const submitAdjustment = () => {
     if (!adjustProduct || !user || !adjustWarehouse) return;
-    const quantity = Number(adjustQuantity);
-    if (!Number.isSafeInteger(quantity) || quantity < 0) return toast.error(copy('Enter a valid whole-number quantity.'));
+    const quantity = toStoredStockQuantity(adjustProduct.stock_unit, Number(adjustQuantity));
+    if (quantity === null) return toast.error(adjustProduct.stock_unit === 'half-yard' ? 'Enter a whole or half yard, such as 0.5 or 1.5.' : copy('Enter a valid whole-number quantity.'));
     const row = stockRows(adjustProduct).find(item => item.warehouse_id === adjustWarehouse);
     const change = quantity - (row?.quantity ?? 0);
     if (change === 0) return setAdjustProduct(null);
@@ -280,9 +361,12 @@ function ProductsPageInner() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="tt-page-title">{t.products.title}</h1>
-          <p className="tt-muted text-sm mt-1">{products.length} product types · {products.reduce((sum, product) => sum + totalStock(product), 0)} individual units in stock</p>
+          <p className="tt-muted text-sm mt-1">{products.length} product types · {products.reduce((sum, product) => sum + displayStockQuantity(product.stock_unit, totalStock(product)), 0)} selling units in stock</p>
         </div>
         {canManageStock && <div className="flex flex-wrap gap-2">
+          {user?.role === 'business_owner' && <Button variant="outline" disabled={convertingYards} onClick={() => void enableHalfYards()}>
+            {convertingYards ? 'Converting yards…' : 'Enable half-yard sales for all yards'}
+          </Button>}
           <Button asChild variant="outline"><a href="/api/products/export" onClick={event => { if (isOffline()) { event.preventDefault(); toast.error(copy('Connect to the internet to export the full product list.')); } }}><Download className="h-4 w-4" strokeWidth={1.75} />{copy('Export products CSV')}</a></Button>
           <Button onClick={() => { setEditProduct(null); setIsFormOpen(true); }}>
             <Plus className="h-4 w-4" strokeWidth={1.75} />
@@ -291,6 +375,13 @@ function ProductsPageInner() {
         </div>}
       </div>
 
+      {canManageStock && <DuplicateCategoryMerge categories={categories} onMerged={async () => {
+        await Promise.all([queryClient.invalidateQueries({ queryKey: ['categories'] }), queryClient.invalidateQueries({ queryKey: ['products'] })]);
+      }} />}
+      {yardFailures.length > 0 && <div role="alert" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+        <p className="font-medium">Some yard products still need attention. Refresh this page before trying again.</p>
+        <ul className="mt-2 list-disc pl-5">{yardFailures.map((failure, index) => <li key={`${failure}-${index}`}>{failure}</li>)}</ul>
+      </div>}
       {/* Filters */}
       <Card>
         <CardContent className="p-4">
@@ -309,9 +400,16 @@ function ProductsPageInner() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">{t.products.all_categories}</SelectItem>
-                {categories.map((cat: { id: string; name: string }) => (
+                {visibleCategories.map((cat: { id: string; name: string }) => (
                   <SelectItem key={cat.id} value={cat.id}>{cat.name}</SelectItem>
                 ))}
+              </SelectContent>
+            </Select>
+            <Select value={warehouseFilter} onValueChange={setWarehouseFilter}>
+              <SelectTrigger aria-label="Filter by location" className="w-full sm:w-48"><SelectValue placeholder="All locations" /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All locations</SelectItem>
+                {warehouses.map(warehouse => <SelectItem key={warehouse.id} value={warehouse.id}>{warehouse.name}</SelectItem>)}
               </SelectContent>
             </Select>
             <Select value={sort} onValueChange={value => setSort(value as ListSort)}>
@@ -403,7 +501,7 @@ function ProductsPageInner() {
                     <TableCell>
                       <div>
                         <p className="font-medium">{productVariantLabel(product)}</p>
-                        <p className="text-xs text-muted-foreground">{copy(product.stock_unit || 'piece')}</p>
+                        <p className="text-xs text-muted-foreground">{displayStockUnit(product.stock_unit)}</p>
                         {product.make && (
                           <p className="text-xs tt-muted">{product.make}</p>
                         )}
@@ -421,11 +519,11 @@ function ProductsPageInner() {
                         <span className="tt-muted text-xs">—</span>
                       )}
                     </TableCell>
-                    <TableCell className="tt-tabular">{formatCurrency(product.cost_price)}</TableCell>
-                    <TableCell className="tt-tabular font-semibold">{formatCurrency(product.selling_price)}</TableCell>
+                    <TableCell className="tt-tabular">{formatCurrency(product.cost_price * (product.stock_unit === 'half-yard' ? 2 : 1))}</TableCell>
+                    <TableCell className="tt-tabular font-semibold">{formatCurrency(product.selling_price * (product.stock_unit === 'half-yard' ? 2 : 1))}</TableCell>
                     <TableCell>
                       <div className="flex items-center gap-2">
-                        <span className="font-semibold tabular-nums">{totalStock(product as ProductWithStock)}</span>
+                        <span className="font-semibold tabular-nums">{displayStockQuantity(product.stock_unit, totalStock(product as ProductWithStock))}</span>
                         {lowStock(product as ProductWithStock) && <Badge variant="warning" className="gap-1"><AlertTriangle className="h-3 w-3" />{t.inventory.low_stock}</Badge>}
                       </div>
                     </TableCell>
@@ -475,7 +573,7 @@ function ProductsPageInner() {
           </DialogHeader>
           <ProductForm
             product={editProduct}
-            categories={categories}
+            categories={visibleCategories}
             onSuccess={() => {
               setIsFormOpen(false);
               setEditProduct(null);
@@ -522,19 +620,19 @@ function ProductsPageInner() {
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <div><span className="tt-muted">{t.products.sku}:</span> <span className="font-medium tt-mono">{viewProduct.sku}</span></div>
                 <div><span className="tt-muted">{t.products.barcode}:</span> <span className="font-medium tt-mono">{viewProduct.barcode || '—'}</span></div>
-                <div><span className="tt-muted">{copy('Average buying cost')}:</span> <span className="font-medium tt-tabular">{formatUnitCost(viewProduct.cost_price)}</span></div>
-                <div><span className="tt-muted">{t.products.selling_price}:</span> <span className="font-semibold tt-tabular" style={{ color: 'var(--c-success)' }}>{formatCurrency(viewProduct.selling_price)}</span></div>
+                <div><span className="tt-muted">{copy('Average buying cost')}:</span> <span className="font-medium tt-tabular">{formatUnitCost(viewProduct.cost_price * (viewProduct.stock_unit === 'half-yard' ? 2 : 1))}</span></div>
+                <div><span className="tt-muted">{t.products.selling_price}:</span> <span className="font-semibold tt-tabular" style={{ color: 'var(--c-success)' }}>{formatCurrency(viewProduct.selling_price * (viewProduct.stock_unit === 'half-yard' ? 2 : 1))}</span></div>
                 <div><span className="tt-muted">{t.products.margin}:</span> <span className="font-medium tt-tabular">
                   {viewProduct.selling_price > 0 ? Math.round(((viewProduct.selling_price - viewProduct.cost_price) / viewProduct.selling_price) * 100) : 0}%
                 </span></div>
                 <div><span className="tt-muted">{t.products.added}:</span> <span className="font-medium">{formatDate(viewProduct.created_at)}</span></div>
               </div>
               <div className="space-y-2 rounded-lg border border-border p-3">
-                <div className="flex items-center justify-between gap-3"><p className="font-medium">{copy('Stock by location')}</p><Badge variant={lowStock(viewProduct) ? 'warning' : 'success'}>{totalStock(viewProduct)} {copy(viewProduct.stock_unit || 'piece')}</Badge></div>
+                <div className="flex items-center justify-between gap-3"><p className="font-medium">{copy('Stock by location')}</p><Badge variant={lowStock(viewProduct) ? 'warning' : 'success'}>{displayStockQuantity(viewProduct.stock_unit, totalStock(viewProduct))} {displayStockUnit(viewProduct.stock_unit)}</Badge></div>
                 {stockRows(viewProduct).length ? stockRows(viewProduct).map(row => (
                   <div key={row.id} className="flex min-h-11 items-center justify-between border-t border-border pt-2 text-sm">
                     <span>{row.warehouse?.name || copy('Location')}</span>
-                    <span className={Number(row.quantity) <= Number(row.min_stock_level ?? 5) ? 'font-semibold text-[var(--c-warn)]' : 'font-semibold'}>{row.quantity}</span>
+                    <span className={Number(row.quantity) <= Number(row.min_stock_level ?? 5) ? 'font-semibold text-[var(--c-warn)]' : 'font-semibold'}>{displayStockQuantity(viewProduct.stock_unit, row.quantity)} {displayStockUnit(viewProduct.stock_unit)}</span>
                   </div>
                 )) : <p className="text-sm text-muted-foreground">{copy('No stock recorded at any location.')}</p>}
                 {canManageStock && <Button type="button" variant="outline" className="min-h-11 w-full" onClick={() => { setViewProduct(null); openAdjustment(viewProduct); }}><SlidersHorizontal className="h-4 w-4" />{t.inventory.adjust_stock}</Button>}
@@ -570,12 +668,12 @@ function ProductsPageInner() {
           <DialogHeader><DialogTitle>{t.inventory.adjust_stock}</DialogTitle></DialogHeader>
           {adjustProduct && <div className="space-y-4">
             <p className="font-medium">{productVariantLabel(adjustProduct)}</p>
-            <div className="space-y-2"><Label>{copy('Location')}</Label><Select value={adjustWarehouse} onValueChange={value => { setAdjustWarehouse(value); setAdjustQuantity(String(stockRows(adjustProduct).find(row => row.warehouse_id === value)?.quantity ?? 0)); }}><SelectTrigger><SelectValue placeholder={copy('Choose a location')} /></SelectTrigger><SelectContent>{warehouses.map(warehouse => <SelectItem key={warehouse.id} value={warehouse.id}>{warehouse.name}</SelectItem>)}</SelectContent></Select></div>
-            <div className="space-y-2"><Label>New quantity (individual units)</Label><Input type="number" min="0" step="1" value={adjustQuantity} onChange={event => setAdjustQuantity(event.target.value)} /></div>
-            {Number(adjustQuantity) > Number(stockRows(adjustProduct).find(row => row.warehouse_id === adjustWarehouse)?.quantity ?? 0) &&
+            <div className="space-y-2"><Label>{copy('Location')}</Label><Select value={adjustWarehouse} onValueChange={value => { setAdjustWarehouse(value); setAdjustQuantity(String(displayStockQuantity(adjustProduct.stock_unit, stockRows(adjustProduct).find(row => row.warehouse_id === value)?.quantity ?? 0))); }}><SelectTrigger><SelectValue placeholder={copy('Choose a location')} /></SelectTrigger><SelectContent>{warehouses.map(warehouse => <SelectItem key={warehouse.id} value={warehouse.id}>{warehouse.name}</SelectItem>)}</SelectContent></Select></div>
+            <div className="space-y-2"><Label>New quantity ({displayStockUnit(adjustProduct.stock_unit)})</Label><Input type="number" min="0" step={adjustProduct.stock_unit === 'half-yard' ? '0.5' : '1'} value={adjustQuantity} onChange={event => setAdjustQuantity(event.target.value)} /></div>
+            {(toStoredStockQuantity(adjustProduct.stock_unit, Number(adjustQuantity)) ?? 0) > Number(stockRows(adjustProduct).find(row => row.warehouse_id === adjustWarehouse)?.quantity ?? 0) &&
               <div className="space-y-2"><Label>{copy('Buying cost per unit for added stock')}</Label><Input type="number" min="0" step="0.01" value={adjustBuyingCost} onChange={event => setAdjustBuyingCost(event.target.value)} placeholder="0.00" /><Label htmlFor="product-stock-expiry">{copy('Expiry date for this delivery (optional)')}</Label><Input id="product-stock-expiry" type="date" value={adjustExpiryDate} onChange={event => setAdjustExpiryDate(event.target.value)} /><Label htmlFor="product-stock-batch">{copy('Batch or lot number (optional)')}</Label><Input id="product-stock-batch" maxLength={100} value={adjustBatchNumber} onChange={event => setAdjustBatchNumber(event.target.value)} /><p className="text-xs text-muted-foreground">{copy('This records the delivery expiry. Ordinary POS does not yet track how many items remain in each batch.')}</p></div>}
             <div className="space-y-2"><Label>Reason (optional)</Label><Textarea value={adjustReason} onChange={event => setAdjustReason(event.target.value)} /></div>
-            <p className="text-sm text-muted-foreground">{copy('Current stock at this location: {count}', { count: stockRows(adjustProduct).find(row => row.warehouse_id === adjustWarehouse)?.quantity ?? 0 })}</p>
+            <p className="text-sm text-muted-foreground">Current stock at this location: {displayStockQuantity(adjustProduct.stock_unit, stockRows(adjustProduct).find(row => row.warehouse_id === adjustWarehouse)?.quantity ?? 0)} {displayStockUnit(adjustProduct.stock_unit)}</p>
             <Button className="min-h-11 w-full" disabled={!adjustWarehouse || adjustQuantity === '' || adjustMutation.isPending} onClick={submitAdjustment}>Save quantity</Button>
           </div>}
         </DialogContent>

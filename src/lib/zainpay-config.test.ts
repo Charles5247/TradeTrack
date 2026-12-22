@@ -10,6 +10,7 @@ const ZAINPAY_ENV_KEYS = [
     `ZAINPAY_${mode}_PUBLIC_KEY`,
     `ZAINPAY_${mode}_PRIVATE_KEY`,
     `ZAINPAY_${mode}_DEFAULT_ZAINBOX`,
+    `ZAINPAY_${mode}_LIFETIME_ZAINBOX`,
     `ZAINPAY_${mode}_WEBHOOK_SECRET`,
     `ZAINPAY_${mode}_SECRET_KEY`,
     `ZAINPAY_${mode}_ZAINBOX_CODE`,
@@ -60,6 +61,16 @@ describe("getZainpayConfig", () => {
       mode: "live",
       baseUrl: "https://live.example",
       publicKey: "live-key",
+    });
+  });
+
+  it("keeps the lifetime destination separate from ordinary subscriptions", () => {
+    process.env.ZAINPAY_MODE = "live";
+    process.env.ZAINPAY_LIVE_DEFAULT_ZAINBOX = "subscriptions-box";
+    process.env.ZAINPAY_LIVE_LIFETIME_ZAINBOX = "lifetime-box";
+    expect(getZainpayConfig()).toMatchObject({
+      defaultZainbox: "subscriptions-box",
+      lifetimeZainbox: "lifetime-box",
     });
   });
 

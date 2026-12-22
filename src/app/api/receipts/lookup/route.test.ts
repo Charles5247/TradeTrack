@@ -34,6 +34,17 @@ it('rejects unauthenticated lookups before querying sales', async () => {
   expect(mocks.from).not.toHaveBeenCalled();
 });
 
+it('returns a half-yard sale as a decimal yard quantity on receipt lookup', async () => {
+  const query = { select: vi.fn(() => query), eq: vi.fn(() => query),
+    maybeSingle: vi.fn(async () => ({ error: null, data: { invoice_number: 'INV-123', total: 3000,
+      items: [{ quantity: 3, unit_price: 1000, discount: 0, total: 3000,
+        product: { name: 'Fabric', sku: 'FAB', stock_unit: 'half-yard' } }] } })) };
+  mocks.from.mockReturnValue(query);
+  const response = await GET(request());
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ receipt: { items: [{ quantity: 1.5, unitPrice: 2000, total: 3000 }] } });
+});
+
 it('surfaces database failure without retrying an unfiltered fallback', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const query = { select: () => query, eq: () => query,

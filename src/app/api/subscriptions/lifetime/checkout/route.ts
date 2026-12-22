@@ -28,7 +28,7 @@ export async function POST(request: NextRequest) {
   if (!/^0[789]\d{9}$/.test(mobile) || !user.email)
     return NextResponse.json({ error: 'Enter a valid Nigerian payment phone number' }, { status: 400 });
   const config = getZainpayConfig();
-  const zainbox = config.defaultZainbox || config.zainboxCode;
+  const zainbox = config.lifetimeZainbox;
   if (!config.publicKey || !zainbox || !process.env.NEXT_PUBLIC_APP_URL ||
     (process.env.VERCEL_ENV === 'production' && config.mode !== 'live'))
     return NextResponse.json({ error: 'Payment gateway is unavailable' }, { status: 503 });
@@ -43,15 +43,17 @@ export async function POST(request: NextRequest) {
     .select('reference,amount_kobo,mode,zainbox_code').eq(itemColumn, item.id).eq('status', 'pending').maybeSingle();
   let reference = previous?.reference;
   let amountKobo = Number(previous?.amount_kobo ?? item.amount_kobo);
-  if (previous && (previous.mode !== config.mode || previous.zainbox_code !== zainbox || amountKobo !== item.amount_kobo))
+  const legacyZainbox = config.defaultZainbox || config.zainboxCode;
+  if (previous && (previous.mode !== config.mode || ![zainbox, legacyZainbox].includes(previous.zainbox_code) || amountKobo !== item.amount_kobo))
     return NextResponse.json({ error: 'Payment details changed. Contact support before retrying.' }, { status: 409 });
+  const checkoutZainbox = previous?.zainbox_code || zainbox;
   if (!reference) {
     reference = `TT-${randomUUID()}`;
     const { data, error } = body.upgradeId
       ? await db.rpc('reserve_lifetime_upgrade_checkout', { p_upgrade_id: item.id,
-        p_reference: reference, p_mode: config.mode, p_zainbox: zainbox })
+        p_reference: reference, p_mode: config.mode, p_zainbox: checkoutZainbox })
       : await db.rpc('reserve_lifetime_checkout', { p_purchase_id: purchase.id,
-        p_reference: reference, p_mode: config.mode, p_zainbox: zainbox });
+        p_reference: reference, p_mode: config.mode, p_zainbox: checkoutZainbox });
     if (error) return NextResponse.json({ error: 'Unable to reserve instalment. Refresh and retry.' }, { status: 409 });
     amountKobo = Number(data.amount_kobo);
   }
@@ -62,7 +64,7 @@ export async function POST(request: NextRequest) {
     const response = await fetch(`${config.baseUrl}/zainbox/card/initialize/payment`, {
       method: 'POST', headers: { Authorization: `Bearer ${config.publicKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ amount: String(amountKobo / 100), currency: 'NGN', txnRef: reference,
-        emailAddress: user.email, mobileNumber: mobile, zainboxCode: zainbox, callBackUrl: callback.href }),
+        emailAddress: user.email, mobileNumber: mobile, zainboxCode: checkoutZainbox, callBackUrl: callback.href }),
       signal: AbortSignal.timeout(20000),
     });
     const result: unknown = await response.json();

@@ -8,6 +8,9 @@ export const PLAN_ORDER = [
   'b5000000-0000-0000-0000-000000000005',
 ];
 
+// Explicit pioneer exception. Keep in sync with the guarded database access migration.
+export const THRIVE_WELL_PIONEER_ORG_ID = '461a56a3-86f0-4385-bc17-c2d0e3694ffa';
+
 export const LIVE_BUSINESS_PLAN_ID = 'c3d4e5f6-a7b8-9012-cdef-123456789012';
 export const CUSTOM_AGREEMENT_PLAN_ID = 'b6000000-0000-0000-0000-000000000006';
 
@@ -21,6 +24,7 @@ export const ELIGIBLE_AI_PLAN_IDS = new Set<string>([
 
 export interface AIEntitlementState {
   active: boolean;
+  organization_id?: string | null;
   plan_id?: string | null;
   trial_ends_at?: string | null;
   valid_until?: string | null;
@@ -53,13 +57,17 @@ export function isValidUntilActive(
 
 /**
  * Authoritative client/route parity check for AI assistant eligibility.
- * Keeps Starter, Small/Mini, Lite, and Free plans excluded unless in an active trial
- * or an eligible lifetime tier.
+ * Keeps Starter, Small/Mini, Lite, and Free plans excluded unless in an active trial,
+ * an eligible lifetime tier, or the guarded pioneer grant.
  */
 export function hasAIEntitlement(state: AIEntitlementState): boolean {
   if (!state.active) return false;
   const serverTime = Date.parse(state.server_time);
   if (!Number.isFinite(serverTime)) return false;
+
+  if (state.organization_id === THRIVE_WELL_PIONEER_ORG_ID) {
+    return true;
+  }
 
   if (state.trial_ends_at && Date.parse(state.trial_ends_at) > serverTime) {
     return true;

@@ -20,6 +20,7 @@ import { createServerClient } from "@supabase/ssr";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import type { Database } from "@/lib/supabase/types";
+import { displayStockQuantity } from '@/lib/inventory/yard-units';
 
 async function getSupabase() {
   const cookieStore = await cookies();
@@ -75,7 +76,7 @@ async function lookupSale(
   const { data: currentSale, error: currentError } = await supabase.from("sales").select(`
       *,
       cashier:users!sales_cashier_id_fkey(full_name),
-      items:sale_items(id, quantity, unit_price, discount, total, product_name_snapshot, product:products(name, sku))
+      items:sale_items(id, quantity, unit_price, discount, total, product_name_snapshot, product:products(name, sku, stock_unit))
     `).eq("invoice_number", invoiceNumber).maybeSingle();
   let sale: Record<string, unknown> | null = currentSale as Record<string, unknown> | null;
   let error = currentError;
@@ -83,7 +84,7 @@ async function lookupSale(
     const legacy = await supabase.from("sales").select(`
       *,
       cashier:users!sales_cashier_id_fkey(full_name),
-      items:sale_items(id, quantity, unit_price, discount, total, product:products(name, sku))
+      items:sale_items(id, quantity, unit_price, discount, total, product:products(name, sku, stock_unit))
     `).eq("invoice_number", invoiceNumber).maybeSingle();
     sale = legacy.data as Record<string, unknown> | null;
     error = legacy.error;
@@ -135,12 +136,12 @@ async function lookupSale(
           discount: number;
           total: number;
           product_name_snapshot?: string | null;
-          product: { name?: string; sku?: string } | null;
+          product: { name?: string; sku?: string; stock_unit?: string } | null;
         }) => ({
           name: item.product_name_snapshot || item.product?.name || "Item",
           sku: item.product?.sku,
-          quantity: item.quantity,
-          unitPrice: item.unit_price,
+          quantity: displayStockQuantity(item.product?.stock_unit, item.quantity),
+          unitPrice: item.product?.stock_unit === 'half-yard' ? item.unit_price * 2 : item.unit_price,
           discount: item.discount,
           total: item.total,
         }),

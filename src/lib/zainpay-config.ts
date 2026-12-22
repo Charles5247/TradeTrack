@@ -9,6 +9,7 @@ export interface ZainpayConfig {
   webhookSecret: string;
   secretKey: string;
   zainboxCode: string;
+  lifetimeZainbox: string;
 }
 
 const MODE_BASE_URLS: Record<ZainpayMode, string> = {
@@ -74,5 +75,6 @@ export function getZainpayConfig(): ZainpayConfig {
     webhookSecret: credential("WEBHOOK_SECRET", "ZAINPAY_WEBHOOK_SECRET"),
     secretKey: credential("SECRET_KEY", "ZAINPAY_SECRET_KEY"),
     zainboxCode: credential("ZAINBOX_CODE", "ZAINPAY_ZAINBOX_CODE"),
+    lifetimeZainbox: process.env[`${prefix}_LIFETIME_ZAINBOX`]?.trim() || "",
   };
 }

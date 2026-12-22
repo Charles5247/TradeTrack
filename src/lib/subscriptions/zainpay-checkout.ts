@@ -45,7 +45,7 @@ export async function verifyCheckout(reference: string) {
   if (lifetime) {
     const checkout = lifetime as CheckoutSnapshot;
     const config = getZainpayConfig();
-    if (checkout.mode !== config.mode || checkout.zainbox_code !== (config.defaultZainbox || config.zainboxCode)
+    if (checkout.mode !== config.mode || ![config.lifetimeZainbox, config.defaultZainbox || config.zainboxCode].filter(Boolean).includes(checkout.zainbox_code)
       || !config.publicKey) throw new Error('Checkout gateway configuration changed');
     if (checkout.status === 'paid') {
       const { data: item } = lifetime.upgrade_id

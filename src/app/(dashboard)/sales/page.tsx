@@ -26,6 +26,7 @@ import { useI18n } from '@/i18n';
 import { AccessGuard } from '@/components/shared/access-guard';
 import { useAuthStore } from '@/store';
 import { effectiveSaleStatus, loadVisibleReversals, withReversalStatus } from '@/lib/sales/effective-sale';
+import { displayStockQuantity, displayStockUnit } from '@/lib/inventory/yard-units';
 
 async function fetchSales(filters: {
   search: string;
@@ -65,10 +66,10 @@ async function fetchSales(filters: {
     return records;
   };
   const [data, historicalData] = await Promise.all([
-    loadPages(makeLiveQuery('id,quantity,product_name_snapshot,product:products(name)')).catch(error => {
+    loadPages(makeLiveQuery('id,quantity,product_name_snapshot,product:products(name,stock_unit)')).catch(error => {
       const failure = error as { code?: string; message?: string };
       if (failure.code !== '42703' || !failure.message?.includes('product_name_snapshot')) throw error;
-      return loadPages(makeLiveQuery('id,quantity,product:products(name)'));
+      return loadPages(makeLiveQuery('id,quantity,product:products(name,stock_unit)'));
     }),
     loadPages(historicalQuery),
   ]);
@@ -521,7 +522,7 @@ function SalesPageInner() {
                     {(viewSale.items as SaleItem[] | undefined)?.map((item) => (
                       <TableRow key={item.id}>
                         <TableCell className="text-sm">{item.product_name_snapshot || item.product?.name || 'Product unavailable'}</TableCell>
-                        <TableCell>{item.quantity}</TableCell>
+                        <TableCell>{displayStockQuantity(item.product?.stock_unit, item.quantity)} {displayStockUnit(item.product?.stock_unit)}</TableCell>
                         <TableCell>{formatCurrency(item.unit_price)}</TableCell>
                         <TableCell>{formatCurrency(item.total)}</TableCell>
                       </TableRow>

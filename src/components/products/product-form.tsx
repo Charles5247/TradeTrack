@@ -26,6 +26,7 @@ import { industryProfile, type StockUnit } from '@/lib/industries';
 import { generateId } from '@/lib/utils/id';
 import { adjustProductStock } from '@/lib/inventory/adjust-stock';
 import { receiveStockAtCost } from '@/lib/inventory/receive-stock';
+import { displayStockQuantity, displayUnitPrice, productSaveErrorMessage, productUnitChangeError, toStoredStockQuantity, toStoredUnitPrice, visibleStockUnits } from '@/lib/inventory/yard-units';
 import { addToSyncQueue, getAllFromOfflineDB, getDB, saveToOfflineDB } from '@/lib/offline/db';
 import { isOffline } from '@/lib/utils/network';
 import { useAuthStore } from '@/store';
@@ -72,7 +73,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
           const balances = (await getAllFromOfflineDB<{ id: string; product_id: string; warehouse_id: string; quantity: number }>('inventory')).filter(row => row.product_id === product.id);
           if (!active) return;
           setStockRows(balances);
-          setQuantity(String(balances.find(row => row.warehouse_id === rows[0]?.id)?.quantity ?? 0));
+          setQuantity(String(displayStockQuantity(product.stock_unit, balances.find(row => row.warehouse_id === rows[0]?.id)?.quantity ?? 0)));
         }
       });
       return () => { active = false; };
@@ -87,7 +88,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         if (!active) return;
         const balances = inventory || [];
         setStockRows(balances);
-        setQuantity(String(balances.find(row => row.warehouse_id === rows[0]?.id)?.quantity ?? 0));
+        setQuantity(String(displayStockQuantity(product.stock_unit, balances.find(row => row.warehouse_id === rows[0]?.id)?.quantity ?? 0)));
       }
     });
     return () => { active = false; };
@@ -120,8 +121,8 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       sku: product?.sku || '',
       units_per_pack: product?.units_per_pack || 1,
       barcode: product?.barcode || '',
-      selling_price: product?.selling_price || 0,
-      cost_price: product?.cost_price || 0,
+      selling_price: displayUnitPrice(product?.stock_unit, product?.selling_price || 0),
+      cost_price: displayUnitPrice(product?.stock_unit, product?.cost_price || 0),
       category_id: product?.category_id || null,
       status: (product?.status as ProductFormData['status']) || 'active',
     },
@@ -131,6 +132,15 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
     const name = categoryName.trim();
     const orgId = organization?.id || useAuthStore.getState().user?.organization_id;
     if (!name || !orgId) return;
+    const normalizedName = name.replace(/\s+/gu, ' ').toLocaleLowerCase();
+    const existing = [...categories, ...createdCategories].find(category =>
+      category.name.trim().replace(/\s+/gu, ' ').toLocaleLowerCase() === normalizedName);
+    if (existing) {
+      setValue('category_id', existing.id, { shouldDirty: true });
+      setIsAddingCategory(false);
+      toast.info('This category already exists. It has been selected.');
+      return;
+    }
     setIsSavingCategory(true);
     try {
       let data!: { id: string; name: string };
@@ -169,10 +179,18 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       toast.error('This is a cached product. Reconnect and look up the code again before saving.');
       return;
     }
+    const unitChangeError = productUnitChangeError(product?.stock_unit, data.stock_unit, isOffline());
+    if (unitChangeError) return toast.error(unitChangeError);
     setIsLoading(true);
     try {
-      const openingQuantity = Number(quantity);
-      if (!Number.isSafeInteger(openingQuantity) || openingQuantity < 0) throw new Error('Enter a valid whole-number quantity.');
+      const unitCost = toStoredUnitPrice(data.stock_unit, data.cost_price);
+      const unitSellingPrice = toStoredUnitPrice(data.stock_unit, data.selling_price);
+      if (unitCost === null || unitSellingPrice === null)
+        throw new Error(data.stock_unit === 'half-yard'
+          ? 'The per-yard price must divide exactly into two half-yard prices in kobo.'
+          : 'Enter a valid price in naira and kobo.');
+      const openingQuantity = toStoredStockQuantity(data.stock_unit, Number(quantity));
+      if (openingQuantity === null) throw new Error(data.stock_unit === 'half-yard' ? 'Enter a whole or half yard, such as 1, 1.5 or 3.5.' : 'Enter a valid whole-number quantity.');
       const stockRow = stockRows.find(row => row.warehouse_id === warehouseId);
       const stockChange = openingQuantity - (stockRow?.quantity ?? 0);
       const receivingExistingStock = Boolean(product?.id && stockChange > 0);
@@ -252,8 +270,8 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         sku: data.sku?.trim() || product?.sku || automaticProductCode(id),
         units_per_pack: data.units_per_pack,
         barcode: data.barcode || null,
-        selling_price: data.selling_price,
-        cost_price: receivingExistingStock ? product!.cost_price : data.cost_price,
+        selling_price: unitSellingPrice,
+        cost_price: receivingExistingStock ? product!.cost_price : unitCost,
         category_id: data.category_id || null,
         supplier_id: product?.supplier_id || null,
         status: data.status,
@@ -263,7 +281,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       };
 
       const retireMissingPhoto = async () => {
-        if (!product || product.image_url === imageUrl) return;
+        if (!product || (product.image_url ?? null) === imageUrl) return;
         const db = await getDB();
         const failed = await db.getAllFromIndex('sync_queue', 'by-status', 'failed');
         for (const entry of failed) {
@@ -273,6 +291,8 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         }
       };
       const saveOffline = async () => {
+        const offlineUnitError = productUnitChangeError(product?.stock_unit, data.stock_unit, true);
+        if (offlineUnitError) throw new Error(offlineUnitError);
         const now = new Date().toISOString();
         const imageId = imageUrl?.startsWith('offline-image:') ? imageUrl.slice('offline-image:'.length) : null;
         const serverPayload = { ...payload, id, image_url: imageId ? null : payload.image_url, updated_at: now, ...(!product ? { created_at: now } : {}) };
@@ -287,7 +307,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         }
         if (stockChange && warehouseId) {
           if (receivingExistingStock) await receiveStockAtCost({ organization_id: orgId, product_id: id,
-            warehouse_id: warehouseId, quantity: stockChange, unit_cost: data.cost_price,
+            warehouse_id: warehouseId, quantity: stockChange, unit_cost: unitCost,
             notes: 'Stock received from product form' }, { forceOffline: true });
           else await adjustProductStock({ organization_id: orgId, user_id: user.id, product_id: id,
             warehouse_id: warehouseId, inventory_id: stockRow?.id, current_quantity: stockRow?.quantity ?? 0,
@@ -311,7 +331,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         if (error) throw error;
 
         if (stockChange > 0) await receiveStockAtCost({ organization_id: orgId, product_id: product.id,
-          warehouse_id: warehouseId, quantity: stockChange, unit_cost: data.cost_price,
+          warehouse_id: warehouseId, quantity: stockChange, unit_cost: unitCost,
           notes: 'Stock received from product form' });
         else if (stockChange < 0) await adjustProductStock({ organization_id: orgId, user_id: user.id, product_id: product.id,
           warehouse_id: warehouseId, inventory_id: stockRow?.id, current_quantity: stockRow?.quantity ?? 0,
@@ -331,7 +351,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
           },
           new_values: {
             name: data.name,
-            selling_price: data.selling_price,
+            selling_price: unitSellingPrice,
             status: data.status,
             image_url: imageUrl,
           },
@@ -378,8 +398,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
 
       onSuccess();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to save product';
-      toast.error(msg);
+      toast.error(productSaveErrorMessage(err));
     } finally {
       setIsLoading(false);
     }
@@ -399,7 +418,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
             setScannedProduct(match);
             setCachedMatch(cached);
             setImageUrl(match.image_url ?? null);
-            reset({ stock_unit:(match.stock_unit as StockUnit)||'piece',variant_size:match.variant_size||'',variant_colour:match.variant_colour||'',model:match.model||'',name: match.name, make: match.make || '', description: match.description || '', sku: match.sku, barcode: match.barcode || '', selling_price: match.selling_price, cost_price: match.cost_price, category_id: match.category_id || null, status: match.status as ProductFormData['status'] });
+            reset({ stock_unit:(match.stock_unit as StockUnit)||'piece',variant_size:match.variant_size||'',variant_colour:match.variant_colour||'',model:match.model||'',name: match.name, make: match.make || '', description: match.description || '', sku: match.sku, units_per_pack:match.units_per_pack||1, barcode: match.barcode || '', selling_price: displayUnitPrice(match.stock_unit, match.selling_price), cost_price: displayUnitPrice(match.stock_unit, match.cost_price), category_id: match.category_id || null, status: match.status as ProductFormData['status'] });
           }}
           onCodeSelected={code => setValue('barcode', code, { shouldDirty: true })}
         />
@@ -425,9 +444,13 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       <div className={showMore ? 'space-y-2' : 'hidden'}>
         <Label htmlFor="stock_unit">{copy('Selling unit')}</Label>
         <select id="stock_unit" {...register('stock_unit')} className="min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2">
-          {Array.from(new Set([...workflow.units,watch('stock_unit')||'piece'])).map(unit=><option key={unit} value={unit}>{copy(unit)}</option>)}
+          {visibleStockUnits(workflow.units, product?.stock_unit || watch('stock_unit') || 'piece')
+            .map(unit=><option key={unit} value={unit}>{unit === 'half-yard' || unit === 'yard' ? 'Yards' : copy(unit)}</option>)}
         </select>
-        <p className="text-xs text-muted-foreground">{copy('Stock quantities and prices use this unit. Use whole units; use g, mL or cm for smaller quantities.')}</p>
+        <p className="text-xs text-muted-foreground">{watch('stock_unit') === 'half-yard'
+          ? 'Enter yards as 0.5, 1, 1.5, 2 and so on.'
+          : copy('Stock quantities and prices use this unit. Use whole units; use g, mL or cm for smaller quantities.')}</p>
+        {watch('stock_unit') === 'half-yard' && <p className="text-xs text-muted-foreground">Enter stock as 0.5, 1, 1.5 yards and so on. Enter buying and selling prices per full yard.</p>}
         <p className="text-xs text-muted-foreground">{copy('Create a separate SKU for every size, colour, model or pack size you stock.')}</p>
       </div>
       {showMore && (workflow.variant || product?.variant_size || product?.variant_colour) && <div className="grid grid-cols-2 gap-4">
@@ -458,7 +481,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-2">
-          <Label htmlFor="cost_price">{copy(product?.id && Number(quantity) > Number(stockRows.find(row => row.warehouse_id === warehouseId)?.quantity ?? 0)
+          <Label htmlFor="cost_price">{copy(product?.id && (toStoredStockQuantity(watch('stock_unit'), Number(quantity)) ?? 0) > Number(stockRows.find(row => row.warehouse_id === warehouseId)?.quantity ?? 0)
             ? 'Buying cost per unit for the new stock *' : 'Cost price per unit *')}</Label>
           <Input
             id="cost_price"
@@ -468,7 +491,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
             {...register('cost_price')}
             error={errors.cost_price?.message}
           />
-          {product?.id && Number(quantity) > Number(stockRows.find(row => row.warehouse_id === warehouseId)?.quantity ?? 0) &&
+          {product?.id && (toStoredStockQuantity(watch('stock_unit'), Number(quantity)) ?? 0) > Number(stockRows.find(row => row.warehouse_id === warehouseId)?.quantity ?? 0) &&
             <p className="text-xs text-muted-foreground">{copy('Enter what you paid for the added units. Trackasuwa will calculate the new average and record it in this product’s history.')}</p>}
         </div>
         <div className="space-y-2">
@@ -519,9 +542,9 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         </div>
       </div>
 
-      <div><Label htmlFor="units_per_pack">Number of {watch('stock_unit') || 'piece'} units in one full pack</Label><Input id="units_per_pack" type="number" min="1" step="1" {...register('units_per_pack')} error={errors.units_per_pack?.message} /><p className="text-xs text-muted-foreground">If you do not sell packs, enter 1.</p></div>
-      <div><Label htmlFor="opening-quantity">Stock you have {product ? 'at this location now' : 'to start with'} (in {watch('stock_unit') || 'piece'} units)</Label><Input id="opening-quantity" type="number" min="0" step="1" value={quantity} onChange={event => setQuantity(event.target.value)} /><p className="text-xs text-muted-foreground">Count everything, including what is inside packs. For now, enter a whole number.</p></div>
-      {warehouses.length > 1 && <div><Label htmlFor="opening-location">Stock location</Label><select id="opening-location" className="min-h-11 w-full rounded-lg border border-input bg-background px-3" value={warehouseId} onChange={event => { setWarehouseId(event.target.value); setQuantity(String(stockRows.find(row => row.warehouse_id === event.target.value)?.quantity ?? 0)); }}>{warehouses.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></div>}
+      <div><Label htmlFor="units_per_pack">Number of {watch('stock_unit') === 'half-yard' ? 'half-yard' : watch('stock_unit') || 'piece'} units in one full pack</Label><Input id="units_per_pack" type="number" min="1" step="1" {...register('units_per_pack')} error={errors.units_per_pack?.message} /><p className="text-xs text-muted-foreground">If you do not sell packs, enter 1.</p></div>
+      <div><Label htmlFor="opening-quantity">Stock you have {product ? 'at this location now' : 'to start with'} (in {watch('stock_unit') === 'half-yard' ? 'yards' : watch('stock_unit') || 'piece'} units)</Label><Input id="opening-quantity" type="number" min="0" step={watch('stock_unit') === 'half-yard' ? '0.5' : '1'} value={quantity} onChange={event => setQuantity(event.target.value)} /><p className="text-xs text-muted-foreground">Count everything, including what is inside packs. {watch('stock_unit') === 'half-yard' ? 'Use 0.5 for half a yard.' : 'Enter a whole number.'}</p></div>
+      {warehouses.length > 1 && <div><Label htmlFor="opening-location">Stock location</Label><select id="opening-location" className="min-h-11 w-full rounded-lg border border-input bg-background px-3" value={warehouseId} onChange={event => { setWarehouseId(event.target.value); setQuantity(String(displayStockQuantity(watch('stock_unit'), stockRows.find(row => row.warehouse_id === event.target.value)?.quantity ?? 0))); }}>{warehouses.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></div>}
       <button type="button" className="text-sm font-medium text-primary underline" onClick={() => setShowMore(value => !value)}>{showMore ? 'Hide optional details' : 'More details (category, barcode, image)'}</button>
       <div className="flex gap-3 pt-2">
         <Button type="button" variant="outline" onClick={onCancel} className="flex-1"><TranslatedText text={"Cancel"} /></Button>
