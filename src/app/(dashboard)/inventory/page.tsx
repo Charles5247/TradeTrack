@@ -31,6 +31,16 @@ import type { InventoryRecord } from '@/lib/offline/db';
 import { compareListRows, useListPreference, type ListSort, type ProductGroup } from '@/lib/lists/preferences';
 import { receiveStockAtCost } from '@/lib/inventory/receive-stock';
 import { visibleWarehouseIds } from '@/lib/warehouses/staff-visibility';
+import { visibleYardProducts } from '@/lib/inventory/visible-yard-products';
+import { displayStockQuantity } from '@/lib/inventory/yard-units';
+
+type InventoryProduct = { id: string; name: string; sku: string; stock_unit?: string | null; status?: string | null; created_at?: string };
+
+function visibleInventoryRows<T extends { product?: InventoryProduct | null }>(rows: T[]): T[] {
+  const products = [...new Map(rows.map(row => row.product).filter((product): product is InventoryProduct => Boolean(product)).map(product => [product.id, product])).values()];
+  const visibleIds = new Set(visibleYardProducts(products).map(product => product.id));
+  return rows.filter(row => !row.product || visibleIds.has(row.product.id));
+}
 
 async function fetchInventory(user: { id: string; organization_id?: string | null; role: string } | null, warehouseId: string, filter: string, search: string, sort: ListSort) {
   const visibleIds = await visibleWarehouseIds(user);
@@ -38,14 +48,14 @@ async function fetchInventory(user: { id: string; organization_id?: string | nul
   const cached = async () => {
     const [rows, products, warehouses] = await Promise.all([
       getAllFromOfflineDB<InventoryRecord>('inventory'),
-      getAllFromOfflineDB<{ id: string; name: string; sku: string; created_at?: string }>('products'),
+      getAllFromOfflineDB<InventoryProduct>('products'),
       getAllFromOfflineDB<Warehouse>('warehouses'),
     ]);
-    return rows.filter(row => (!visibleIds || visibleIds.has(row.warehouse_id)) && (!warehouseId || warehouseId === 'all' || row.warehouse_id === warehouseId)
-      && (filter !== 'low' || (row.quantity > 0 && row.quantity < 10))
-      && (filter !== 'out' || row.quantity === 0))
+    return visibleInventoryRows(rows.filter(row => (!visibleIds || visibleIds.has(row.warehouse_id)) && (!warehouseId || warehouseId === 'all' || row.warehouse_id === warehouseId))
       .map(row => ({ ...row, product: products.find(product => product.id === row.product_id) || null,
-        warehouse: { name: warehouses.find(warehouse => warehouse.id === row.warehouse_id)?.name || '' } }))
+        warehouse: { name: warehouses.find(warehouse => warehouse.id === row.warehouse_id)?.name || '' } })))
+      .filter(row => (filter !== 'low' || (row.quantity > 0 && row.quantity < 10))
+        && (filter !== 'out' || row.quantity === 0))
       .filter(row => !search || [row.product?.name, row.product?.sku].some(value => value?.toLowerCase().includes(search.toLowerCase())))
       .sort((a, b) => sort === 'newest' ? String(b.product?.created_at).localeCompare(String(a.product?.created_at)) : sort === 'oldest' ? String(a.product?.created_at).localeCompare(String(b.product?.created_at)) : (sort === 'za' ? -1 : 1) * String(a.product?.name).localeCompare(String(b.product?.name)));
   };
@@ -55,13 +65,11 @@ async function fetchInventory(user: { id: string; organization_id?: string | nul
   const pageSize = 500;
   try {
   for (let start = 0; ; start += pageSize) {
-    let query = supabase.from('inventory').select(`*,product:products!inventory_product_id_fkey(id,name,sku,barcode,selling_price,cost_price,image_url,status,created_at,category:categories(name),supplier:suppliers(name)),warehouse:warehouses!inventory_warehouse_id_fkey(name)`)
+    let query = supabase.from('inventory').select(`*,product:products!inventory_product_id_fkey(id,name,sku,stock_unit,barcode,selling_price,cost_price,image_url,status,created_at,category:categories(name),supplier:suppliers(name)),warehouse:warehouses!inventory_warehouse_id_fkey(name)`)
       .order(sort === 'newest' || sort === 'oldest' ? 'created_at' : 'name', { ascending: sort === 'az' || sort === 'oldest', referencedTable: 'product' })
       .range(start, start + pageSize - 1);
     if (warehouseId && warehouseId !== 'all') query = query.eq('warehouse_id', warehouseId);
     if (visibleIds) query = query.in('warehouse_id', [...visibleIds]);
-    if (filter === 'low') query = query.filter('quantity', 'gt', 0).filter('quantity', 'lt', 10);
-    else if (filter === 'out') query = query.eq('quantity', 0);
     const { data, error } = await query;
     if (error) throw error;
     items.push(...((data || []) as Record<string, unknown>[]));
@@ -72,14 +80,17 @@ async function fetchInventory(user: { id: string; organization_id?: string | nul
     await saveToOfflineDB('products', (data || []).map(row => row.product).filter(Boolean));
     if (!data || data.length < pageSize) break;
   }
+  const visibleItems = visibleInventoryRows(items as (Record<string, unknown> & { product?: InventoryProduct | null })[]);
+  const filteredItems = visibleItems.filter(i => (filter !== 'low' || (Number(i.quantity) > 0 && Number(i.quantity) < 10))
+    && (filter !== 'out' || Number(i.quantity) === 0));
   if (search) {
-    return items.filter((i: Record<string, unknown>) => {
+    return filteredItems.filter((i: Record<string, unknown>) => {
       const product = i.product as { name?: string; sku?: string } | null;
       return product?.name?.toLowerCase().includes(search.toLowerCase()) ||
              product?.sku?.toLowerCase().includes(search.toLowerCase());
     });
   }
-  return items;
+  return filteredItems;
   } catch { return cached(); }
 }
 
@@ -519,7 +530,7 @@ function InventoryPageInner() {
               </TableHeader>
               <TableBody>
                 {displayInventory.map((item: Record<string, unknown>, index) => {
-                  const product = item.product as { id: string; name: string; sku: string } | null;
+                  const product = item.product as InventoryProduct | null;
                   const warehouse = item.warehouse as { name: string } | null;
                   const qty = Number(item.quantity);
                   const minStock = Number(item.min_stock_level);
@@ -547,10 +558,10 @@ function InventoryPageInner() {
                           className="font-bold tt-tabular"
                           style={{ color: rowTone ?? 'var(--c-success)' }}
                         >
-                          {qty}
+                          {displayStockQuantity(product?.stock_unit, qty)}
                         </span>
                       </TableCell>
-                      <TableCell className="tt-tabular">{minStock}</TableCell>
+                      <TableCell className="tt-tabular">{displayStockQuantity(product?.stock_unit, minStock)}</TableCell>
                       <TableCell>{getStockBadge(qty, minStock)}</TableCell>
                       <TableCell className="text-xs tt-muted">
                         {item.updated_at ? formatDateTime(String(item.updated_at)) : '\u2014'}
