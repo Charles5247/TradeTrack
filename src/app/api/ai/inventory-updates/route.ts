@@ -3,6 +3,7 @@ import { assertExpectedAccount } from '@/lib/auth/expected-account';
 import { sameRequestOrigin } from '@/lib/auth/same-origin';
 import { AIApiError, mapAIRpcError, toAIApiErrorResponse } from '@/lib/ai/api-error';
 import { hasAIEntitlement } from '@/lib/ai/entitlement';
+import { retrySupabaseRpc } from '@/lib/ai/transient-retry';
 import {
   inventoryOperationRecordSchema,
   inventoryUpdateActionSchema,
@@ -161,7 +162,7 @@ export async function POST(request: Request) {
     const body = inventoryUpdateActionSchema.parse(await request.json());
 
     if (body.action !== 'status') {
-      const { data: sub, error: subErr } = await db.rpc('verify_business_subscription');
+      const { data: sub, error: subErr } = await retrySupabaseRpc(async () => db.rpc('verify_business_subscription'));
       if (subErr) {
         throw new AIApiError(503, 'AI_UNAVAILABLE', 'Assistant service is unavailable right now.');
       }
@@ -181,27 +182,27 @@ export async function POST(request: Request) {
     }
 
     if (body.action === 'approve') {
-      const { data, error } = await db.rpc('approve_ai_inventory_update', {
+      const { data, error } = await retrySupabaseRpc(async () => db.rpc('approve_ai_inventory_update', {
         p_operation_id: body.operationId,
         p_review_digest: body.reviewDigest,
-      });
+      }));
       if (error) throw mapAIRpcError(error.message);
       return mapOperationOutcomeResponse(inventoryOperationRecordSchema.parse(data));
     }
 
     if (body.action === 'execute') {
-      const { data, error } = await db.rpc('execute_ai_inventory_update', {
+      const { data, error } = await retrySupabaseRpc(async () => db.rpc('execute_ai_inventory_update', {
         p_operation_id: body.operationId,
         p_review_digest: body.reviewDigest,
-      });
+      }));
       if (error) throw mapAIRpcError(error.message);
       return mapOperationOutcomeResponse(inventoryOperationRecordSchema.parse(data));
     }
 
     // action === 'status' (lost-response recovery)
-    const { data, error } = await db.rpc('get_ai_inventory_operation', {
+    const { data, error } = await retrySupabaseRpc(async () => db.rpc('get_ai_inventory_operation', {
       p_operation_id: body.operationId,
-    });
+    }));
     if (error) throw mapAIRpcError(error.message);
     return Response.json(
       { operation: inventoryOperationRecordSchema.parse(data) },

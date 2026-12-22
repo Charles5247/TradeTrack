@@ -7,7 +7,7 @@ import type { ImportRow } from '@/lib/imports/preview';
 import type { StockReceipt } from '@/lib/inventory/receive-stock';
 import { STOCK_UNITS } from '@/lib/industries';
 import { clearOfflineVoiceDrafts, hasPendingOfflineVoiceDrafts } from '@/lib/ai/audio-capture';
-import { approvalSchema, executionSchema, reviewActionSchema, reviewSnapshotSchema, reviewedOperationSchema,
+import { approvalSchema, executionSchema, batchExecutionSchema, reviewActionSchema, reviewSnapshotSchema, reviewedOperationSchema,
   selectionSchema, serverReviewSchema, sourceSchema, reviewRowSchema, stockReviewIdSchema, StockReviewRequestError, duplicateResolutionSchema,
   type ReviewRowInput, type StockApproval, type StockSelection, type StockReviewSnapshot, type StockSource,
   type ReviewedStockOperation, type StockExecution, type DuplicateResolution } from './stock-review-contract';
@@ -378,6 +378,79 @@ export function createStockReview(scopeInput: StockReviewScope, job: string, sou
   });
 }
 
+/**
+ * Safely append newly dictated Live Haul rows onto an active unsubmitted draft
+ * while preserving compare-and-swap revision checks and completed/pending rows.
+ */
+export async function appendLiveHaulRows(
+  scopeInput: StockReviewScope,
+  supplied: StockReviewDraft,
+  newSourceRows: ImportRow[],
+  options?: { defaultWarehouseId?: string },
+): Promise<StockReviewDraft> {
+  const scope = copyScope(scopeInput);
+  if (newSourceRows.length === 0) return supplied;
+  return patch(scope, supplied, current => {
+    if (current.pendingApproval || current.conflict) {
+      throw new Error('Check pending approvals or conflicts before adding more items to this draft.');
+    }
+    if (current.rows?.some(row => row.state !== 'draft' && row.state !== 'saved')) {
+      throw new Error('Check pending receipts before adding more items to this draft.');
+    }
+    const startIndex = current.sourceRows.length;
+    const nextSourceRows = [...current.sourceRows, ...newSourceRows];
+    if (!current.rows) {
+      return {
+        ...current,
+        sourceRows: nextSourceRows,
+        selection: undefined,
+        syncError: undefined,
+      };
+    }
+    const usedIds = new Set(current.rows.map(row => row.receiptId));
+    const fallbackWarehouseId =
+      options?.defaultWarehouseId || current.rows.find(row => row.warehouseId)?.warehouseId || '';
+    const appendedRows: StockReviewRow[] = newSourceRows.map((source, offset) => {
+      const index = startIndex + offset;
+      let receiptId = `${current.job}:${index}`;
+      let suffix = index;
+      while (usedIds.has(receiptId)) {
+        suffix += 1;
+        receiptId = `${current.job}:${suffix}`;
+      }
+      usedIds.add(receiptId);
+      const name = String(source.name || '').trim();
+      const sku = String(source.sku || '').trim();
+      const printedUnit = STOCK_UNITS.find(unit => unit === source.stock_unit);
+      const hasUnknownUnit = Boolean(source.source_unit || source.stock_unit === 'unknown');
+      const stockUnit = printedUnit ?? (hasUnknownUnit ? '' : 'piece');
+      return {
+        receiptId,
+        source: sourceLabel(source, index),
+        mode: 'new',
+        newName: name,
+        newSku: sku || `AUTO-${receiptId.replace(':', '-')}`,
+        stockUnit,
+        sellingPrice: String(source.selling_price ?? ''),
+        productId: '',
+        warehouseId: fallbackWarehouseId,
+        quantity: String(source.opening_stock ?? ''),
+        unitCost: String(source.cost_price ?? ''),
+        zeroConfirmed: false,
+        state: 'draft',
+      };
+    });
+    return {
+      ...current,
+      sourceRows: nextSourceRows,
+      rows: [...current.rows, ...appendedRows],
+      dirty: true,
+      selection: undefined,
+      syncError: undefined,
+    };
+  });
+}
+
 export function saveStockReview(scopeInput: StockReviewScope, currentDraft: StockReviewDraft, rows: StockReviewRow[]): Promise<StockReviewDraft> {
   const scope = copyScope(scopeInput);
   return patch(scope, currentDraft, current => {
@@ -627,6 +700,58 @@ export async function submitStockReviewReceipt(scope: StockReviewScope, value: S
   });
   if (result.row_index !== attempt.row_index || result.operation_id !== attempt.operation_id || result.receipt_id !== attempt.receipt_id) throw invalidDraft();
   return result;
+}
+
+export async function submitStockReviewBatch(scope: StockReviewScope, values: StockReviewAttempt[]): Promise<StockExecution[]> {
+  if (values.length === 0) return [];
+  const attempts = values.map(v => attemptSchema.parse(v));
+  const job = attempts[0].job;
+  const approvalId = attempts[0].approval_id;
+  for (const attempt of attempts) {
+    if (attempt.organization_id !== scope.organizationId) throw scopeError();
+    if (!attempt.approval_id || !attempt.operation_id || attempt.job !== job || attempt.approval_id !== approvalId) {
+      throw new Error('This older receipt must be checked first. Its raw fields cannot be submitted again.');
+    }
+  }
+  const byRowIndex = new Map(attempts.map(a => [a.row_index, a]));
+  const response = await request(scope, '/api/ai/stock-receipts', batchExecutionSchema, {
+    action: 'execute_reviewed_batch',
+    job,
+    approval_id: approvalId,
+    row_indices: attempts.map(a => a.row_index),
+  });
+  for (const result of response.results) {
+    const attempt = byRowIndex.get(result.row_index);
+    if (!attempt || result.operation_id !== attempt.operation_id || result.receipt_id !== attempt.receipt_id) {
+      throw invalidDraft();
+    }
+  }
+  return response.results;
+}
+
+export async function recordStockExecutionBatch(scope: StockReviewScope, supplied: StockReviewDraft, results: StockExecution[]) {
+  if (results.length === 0) return supplied;
+  const parsedResults = results.map(r => executionSchema.parse(r));
+  const resultByIndex = new Map(parsedResults.map(r => [r.row_index, r]));
+  return patch(scope, supplied, current => ({ ...current, selection: undefined,
+    rows: current.rows?.map((row, index): StockReviewRow => {
+      const result = resultByIndex.get(index);
+      if (!result) return row;
+      if (row.attempt?.operation_id !== result.operation_id || row.attempt.receipt_id !== result.receipt_id || !row.operation) throw invalidDraft();
+      if (row.state === 'saved') {
+        if (result.status !== 'completed' || result.product_id !== row.savedProductId) throw invalidDraft();
+        return row;
+      }
+      if (result.status === 'completed') return { ...row, state: 'saved', savedProductId: result.product_id,
+        operation: { ...row.operation, status: 'completed', result }, error: undefined };
+      return { ...row, state: 'draft', attempt: undefined, operation: undefined, error: result.message, changes: result.changes };
+    }) || null }));
+}
+
+export function isStockReviewFullyDone(draft: StockReviewDraft | null | undefined): boolean {
+  if (!draft?.rows?.length) return false;
+  if (draft.pendingApproval || draft.conflict) return false;
+  return draft.rows.some(row => row.state === 'saved') && draft.rows.every(row => row.state === 'saved' || Boolean(row.resolution));
 }
 
 export async function recordStockExecution(scope: StockReviewScope, supplied: StockReviewDraft, result: StockExecution) {

@@ -2,13 +2,15 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { ArrowLeft, ArrowRight, Check, Clock3, FileText, Receipt, TriangleAlert, WifiOff } from 'lucide-react';
+import { MotionConfig, motion } from 'framer-motion';
+import { ArrowLeft, ArrowRight, Check, Clock3, FileText, Receipt, Sparkles, TriangleAlert, WifiOff } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { getDB } from '@/lib/offline/db';
 import { loadStockReview, saveStockReview, initializeStockReviewRows, saveServerStockReview,
-  previewStockSelection, approveStockSelection, submitStockReviewReceipt, recordStockExecution,
+  previewStockSelection, approveStockSelection, submitStockReviewReceipt, submitStockReviewBatch,
+  recordStockExecution, recordStockExecutionBatch, clearStockReview, isStockReviewFullyDone,
   resolveFirstStockLocation, stageFirstStockLocation, toServerRow,
-  type StockReviewDraft, type StockReviewRow, type StockReviewScope } from '@/lib/ai/stock-review-draft';
+  type StockReviewAttempt, type StockReviewDraft, type StockReviewRow, type StockReviewScope } from '@/lib/ai/stock-review-draft';
 import { useAuthStore } from '@/store';
 import { useCopy } from '@/i18n/text';
 import { Button } from '@/components/ui/button';
@@ -22,6 +24,8 @@ import { generateId } from '@/lib/utils/id';
 import { saveWarehouse, WarehouseCreateRejected } from '@/lib/warehouses/save-warehouse';
 import styles from './stock-receiving-review.module.css';
 import { LocalPriceCheck } from './local-price-check';
+import { StockStagingToolbar, type StockStagingFilter } from './stock-staging-toolbar';
+import type { MarketPriceItemResult } from '@/lib/ai/market-price-contract';
 import { StockReviewRequestError, type DuplicateResolution } from '@/lib/ai/stock-review-contract';
 import { applyDraftPatchBundle, restoreDraftPatchUndo, type DraftPatchUndoSnapshot } from '@/lib/ai/harness/draft-patcher';
 import type { PendingDraftPatchBundle } from '@/lib/ai/harness/types';
@@ -39,6 +43,8 @@ type ReviewProps = {
   pendingPatchBundle?: PendingDraftPatchBundle | null;
   onPatchApplied?: (patchId: string) => void;
   onDraftRowsChange?: (rows: StockReviewRow[]) => void;
+  onReviewAutoClosed?: (jobId: string) => void;
+  onStartNewStockIntake?: () => void;
 };
 type RowCorrections = Partial<Pick<StockReviewRow, 'productId' | 'warehouseId' | 'quantity' | 'unitCost' | 'zeroConfirmed' | 'mode' | 'newName' | 'newSku' | 'stockUnit' | 'sellingPrice' | 'resolution'>>;
 const pageSize = 20;
@@ -119,6 +125,61 @@ function comparableDuplicate(first: StockReviewRow, second: StockReviewRow, sour
     && validQuantity(first.quantity) && validQuantity(second.quantity);
 }
 
+function normalizeCatalogText(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function buildTrigrams(text: string): Set<string> {
+  const padded = text.length < 3 ? text.padEnd(3, ' ') : text;
+  const set = new Set<string>();
+  for (let i = 0; i <= padded.length - 3; i += 1) {
+    set.add(padded.slice(i, i + 3));
+  }
+  return set;
+}
+
+export function computeCatalogSimilarity(query: string, candidate: string): number {
+  const a = normalizeCatalogText(query);
+  const b = normalizeCatalogText(candidate);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+
+  const aTokens = new Set(a.split(' ').filter(Boolean));
+  const bTokens = new Set(b.split(' ').filter(Boolean));
+  let sharedTokens = 0;
+  for (const token of aTokens) {
+    if (bTokens.has(token)) sharedTokens += 1;
+  }
+  const tokenDice = (2 * sharedTokens) / (aTokens.size + bTokens.size);
+
+  const aTrigrams = buildTrigrams(a);
+  const bTrigrams = buildTrigrams(b);
+  let sharedTrigrams = 0;
+  for (const gram of aTrigrams) {
+    if (bTrigrams.has(gram)) sharedTrigrams += 1;
+  }
+  const trigramDice = (2 * sharedTrigrams) / (aTrigrams.size + bTrigrams.size);
+
+  return 0.5 * tokenDice + 0.5 * trigramDice;
+}
+
+export function findBestFuzzyCatalogMatch(
+  queryName: string,
+  products: Product[],
+  threshold = 0.62,
+): { product: Product; score: number } | null {
+  const clean = normalizeCatalogText(queryName);
+  if (clean.length < 3) return null;
+  let best: { product: Product; score: number } | null = null;
+  for (const product of products) {
+    const score = computeCatalogSimilarity(clean, product.name);
+    if (score >= threshold && (!best || score > best.score)) {
+      best = { product, score };
+    }
+  }
+  return best;
+}
+
 function initialRows(
   sourceRows: ImportRow[], products: Product[], warehouses: Warehouse[], job: string, photo: boolean,
 ): StockReviewRow[] {
@@ -139,17 +200,20 @@ function initialRows(
     const candidates = Array.from(new Set([`barcode:${barcode.toLowerCase()}`, `sku:${sku.toLowerCase()}`, `name:${name.toLowerCase()}`]
       .flatMap(key => byIdentifier.get(key) ?? [])));
     const product = candidates.length === 1 ? candidates[0] : undefined;
+    // Keep fuzzy matches safe in mode: 'new' so the Owner explicitly confirms matching an existing product.
+    if (candidates.length === 0 && name) {
+      findBestFuzzyCatalogMatch(name, products);
+    }
     const printedUnit = sourceStockUnit(source);
     const stockUnit = printedUnit && printedUnit !== 'unknown' ? printedUnit : (printedUnit || photo) ? '' : 'piece';
-    const needsUnitReview = printedUnit === 'unknown'
-      || (!!printedUnit && candidates.length > 0 && printedUnit !== product?.stock_unit)
-      || (photo && !printedUnit);
+    const unitConversionConflict = printedUnit === 'unknown'
+      || (!!printedUnit && candidates.length > 0 && printedUnit !== product?.stock_unit);
     const receiptId = `${job}:${index}`;
     return { receiptId, source: name || `Source row ${index + 1}`,
       mode: candidates.length === 0 ? 'new' : 'existing', newName: name, newSku: sku || (candidates.length === 0 ? internalSku(receiptId) : ''), stockUnit,
       sellingPrice: String(source.selling_price ?? ''), productId: product?.id ?? '',
-      warehouseId: main, quantity: needsUnitReview ? '' : String(source.opening_stock ?? ''),
-      unitCost: needsUnitReview ? '' : String(source.cost_price ?? ''),
+      warehouseId: main, quantity: unitConversionConflict ? '' : String(source.opening_stock ?? ''),
+      unitCost: unitConversionConflict ? '' : String(source.cost_price ?? ''),
       zeroConfirmed: false, state: 'draft' };
   });
 }
@@ -232,6 +296,7 @@ function display(value: unknown) { return typeof value === 'string' ? value : JS
 
 export function StockReceivingReview({
   job,
+  rows,
   onBusyChange,
   onBackToOverview,
   visible = true,
@@ -240,17 +305,20 @@ export function StockReceivingReview({
   pendingPatchBundle,
   onPatchApplied,
   onDraftRowsChange,
+  onReviewAutoClosed,
+  onStartNewStockIntake,
 }: ReviewProps) {
   const user = useAuthStore(state => state.user), copy = useCopy();
   if (!user?.organization_id || user.role !== 'business_owner' || user.status !== 'active')
     return <p role="alert">{copy('An active business owner must sign in to review these receipts.')}</p>;
   return <StockReceivingReviewForAccount key={`${user.organization_id}:${user.id}:${job}`}
-    scope={{ ownerId: user.id, organizationId: user.organization_id }} job={job} visible={visible} localPrices={localPrices} priceWrites={priceWrites} onBusyChange={onBusyChange} onBackToOverview={onBackToOverview} pendingPatchBundle={pendingPatchBundle} onPatchApplied={onPatchApplied} onDraftRowsChange={onDraftRowsChange} />;
+    scope={{ ownerId: user.id, organizationId: user.organization_id }} job={job} sourceRowCount={rows.length} visible={visible} localPrices={localPrices} priceWrites={priceWrites} onBusyChange={onBusyChange} onBackToOverview={onBackToOverview} pendingPatchBundle={pendingPatchBundle} onPatchApplied={onPatchApplied} onDraftRowsChange={onDraftRowsChange} onReviewAutoClosed={onReviewAutoClosed} onStartNewStockIntake={onStartNewStockIntake} />;
 }
 
 function StockReceivingReviewForAccount({
   scope,
   job,
+  sourceRowCount,
   onBusyChange,
   onBackToOverview,
   visible,
@@ -259,7 +327,9 @@ function StockReceivingReviewForAccount({
   pendingPatchBundle,
   onPatchApplied,
   onDraftRowsChange,
-}: Omit<ReviewProps, 'rows'> & { scope: StockReviewScope }) {
+  onReviewAutoClosed,
+  onStartNewStockIntake,
+}: Omit<ReviewProps, 'rows'> & { scope: StockReviewScope; sourceRowCount: number }) {
   const copy = useCopy();
   const isOnline = useOnlineStatus();
   const [products, setProducts] = useState<Product[]>([]), [warehouses, setWarehouses] = useState<Warehouse[]>([]);
@@ -276,16 +346,21 @@ function StockReceivingReviewForAccount({
   const [selectedIds, setSelectedIds] = useState<string[]>([]), [physicalReceived, setPhysicalReceived] = useState(false);
   const [loading, setLoading] = useState(true), [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [catalogError, setCatalogError] = useState(''), [reviewing, setReviewing] = useState(false), [reload, setReload] = useState(0);
-  const [filter, setFilter] = useState<'all' | 'attention' | 'ready' | null>(null);
+  const [filter, setFilter] = useState<StockStagingFilter | null>(null);
   const [focusedRow, setFocusedRow] = useState<string | null>(null);
   const [editor, setEditor] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const [dismissedFuzzyIds, setDismissedFuzzyIds] = useState<Set<string>>(() => new Set());
+  const [confirmedPhotoUnits, setConfirmedPhotoUnits] = useState<Set<string>>(() => new Set());
+  const [newlyArrivedIds, setNewlyArrivedIds] = useState<Set<string>>(() => new Set());
+  const [marketPricesByReceiptId, setMarketPricesByReceiptId] = useState<Record<string, MarketPriceItemResult>>({});
   const [deliveryReference, setDeliveryReference] = useState('');
   const [checkDelivery, setCheckDelivery] = useState(false);
   const [distinctDelivery, setDistinctDelivery] = useState(false);
   const [resolutionNotice, setResolutionNotice] = useState('');
   const [page, setPage] = useState(0);
   const [approvalPage, setApprovalPage] = useState(0);
+  const [autoClosed, setAutoClosed] = useState(false);
   const [resultPage, setResultPage] = useState(0);
   const [resultRequested, setResultRequested] = useState(false);
   const [editingRemaining, setEditingRemaining] = useState(false);
@@ -460,6 +535,38 @@ function StockReceivingReviewForAccount({
   }, [draft?.rows, onDraftRowsChange]);
 
   useEffect(() => {
+    const active = current.current;
+    if (
+      loading ||
+      working.current ||
+      !active ||
+      active.job !== job ||
+      sourceRowCount <= active.sourceRows.length
+    ) {
+      return;
+    }
+    const previousCount = active.sourceRows.length;
+    let cancelled = false;
+    void loadStockReview(scope)
+      .then(latest => {
+        if (cancelled || !sameAccount() || !latest || latest.job !== job) return;
+        const addedIds = (latest.rows ?? [])
+          .slice(previousCount)
+          .map(item => item.receiptId);
+        if (addedIds.length > 0) {
+          setNewlyArrivedIds(prev => new Set([...prev, ...addedIds]));
+        }
+        accept(latest);
+      })
+      .catch(() => {
+        /* Keep existing view intact if live sync reload fails transiently. */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accept, job, loading, sameAccount, scope, sourceRowCount]);
+
+  useEffect(() => {
     if (
       !pendingPatchBundle ||
       pendingPatchBundle.jobId !== job ||
@@ -581,10 +688,35 @@ function StockReceivingReviewForAccount({
       seen.get(key)!.add(row.receiptId);
     }
   }
+  const fuzzyMatchById = useMemo(() => {
+    const map = new Map<string, { product: Product; score: number }>();
+    for (const row of rows) {
+      if (row.state !== 'draft' || row.resolution || row.mode !== 'new' || dismissedFuzzyIds.has(row.receiptId)) {
+        continue;
+      }
+      const candidateName = row.newName || row.source;
+      if (!candidateName) continue;
+      const match = findBestFuzzyCatalogMatch(candidateName, selectableProducts);
+      if (match) map.set(row.receiptId, match);
+    }
+    return map;
+  }, [dismissedFuzzyIds, rows, selectableProducts]);
   const issuesByRow = new Map(rows.filter(row => row.state === 'draft' && !row.resolution).map(row => {
-    const issues = rowIssues(row, productById.get(row.productId), warehouseById.get(row.warehouseId));
+    const product = productById.get(row.productId);
+    const issues = rowIssues(row, product, warehouseById.get(row.warehouseId));
+    const rowIndex = sourceIndexById.get(row.receiptId);
+    const printedUnit = rowIndex !== undefined ? sourceStockUnit(draft?.sourceRows[rowIndex]) : undefined;
+    if (draft?.source?.kind === 'image' && !printedUnit) {
+      if (row.mode === 'new' && !STOCK_UNITS.some(unit => unit === row.stockUnit)) {
+        issues.push('Confirm unit: choose the stock unit for this photo item.');
+      } else if (row.mode === 'existing' && product && !confirmedPhotoUnits.has(row.receiptId)) {
+        issues.push(`Confirm unit: verify quantity and cost are in ${product.stock_unit}.`);
+      }
+    }
     if (row.mode === 'new' && (productNames.has(row.newName.trim().toLowerCase()) || productSkus.has(row.newSku.trim().toLowerCase())))
       issues.push('A product with this name or SKU is already in your catalog. Match it before receiving.');
+    if (fuzzyMatchById.has(row.receiptId))
+      issues.push('Confirm whether this matches an existing product or keep as new.');
     if (keysByRow.get(row.receiptId)?.some(key => (seen.get(key)?.size ?? 0) > 1))
       issues.push('This product appears on multiple lines. Editing saves the draft. Choose Compare repeated rows to resolve the repeat.');
     return [row.receiptId, issues] as const;
@@ -593,6 +725,8 @@ function StockReceivingReviewForAccount({
   const selectedIdSet = new Set(selectedIds);
   const selected = rows.filter(row => selectedIdSet.has(row.receiptId) && eligible(row));
   const needsAttention = rows.filter(row => row.state === 'draft' && !row.resolution && (!eligible(row) || !!row.error));
+  const missingPriceRows = rows.filter(row => row.state === 'draft' && !row.resolution && row.mode === 'new' && !validCost(row.sellingPrice));
+  const duplicateFilterRows = rows.filter(row => Boolean(row.resolution) || (row.state === 'draft' && !row.resolution && Boolean(keysByRow.get(row.receiptId)?.some(key => (seen.get(key)?.size ?? 0) > 1))));
   const readyRows = rows.filter(row => eligible(row) && !row.error);
   const completedCount = rows.filter(row => row.state === 'saved').length;
   const pendingApprovalRows = new Set(draft?.pendingApproval?.groups.map(group => group.row_index));
@@ -602,11 +736,16 @@ function StockReceivingReviewForAccount({
   const remainingCount = rows.filter((row, index) => row.state === 'draft' && !row.resolution && !pendingApprovalRows.has(index)).length;
   const currentFilter = filter ?? (bulk ? (needsAttention.length ? 'attention' : 'ready') : 'all');
   const attentionSet = new Set(needsAttention);
+  const missingPriceSet = new Set(missingPriceRows);
+  const duplicateSet = new Set(duplicateFilterRows);
   const readySet = new Set(readyRows);
   const search = query.trim().toLowerCase();
   const visibleRows = rows.map((row, index) => ({ row, index })).filter(({ row }) =>
     (currentFilter === 'all' || row.receiptId === focusedRow || row.receiptId === editor
-      || (currentFilter === 'attention' ? attentionSet : readySet).has(row))
+      || (currentFilter === 'attention' ? attentionSet
+        : currentFilter === 'missing_price' ? missingPriceSet
+        : currentFilter === 'duplicates' ? duplicateSet
+        : readySet).has(row))
     && (!search || [row.source, row.newName, row.newSku, productById.get(row.productId)?.name, productById.get(row.productId)?.sku]
       .some(value => value?.toLowerCase().includes(search))));
   const currentPage = Math.min(page, Math.max(0, Math.ceil(visibleRows.length / pageSize) - 1));
@@ -755,14 +894,62 @@ function StockReceivingReviewForAccount({
     setEditingRemaining(false);
     setReviewing(false); setSelectedIds([]); setPhysicalReceived(false);
     if (approved.pendingApproval) return;
-    for (const index of indices) {
-      if (!sameAccount()) throw new Error('The signed-in account changed. Reopen this review.');
-      try { await execute(index); }
-      catch (cause) {
-        if (!sameAccount()) throw cause;
-        const latest = current.current;
-        if (latest?.rows) accept(await saveStockReview(scope, latest, latest.rows.map((row, rowIndex) => rowIndex === index
-          ? { ...row, error: 'Receipt confirmation pending. Check its original status before retrying.' } : row)));
+    const batchSize = 10;
+    if (indices.length > 2) {
+      for (let start = 0; start < indices.length; start += batchSize) {
+        if (!sameAccount()) throw new Error('The signed-in account changed. Reopen this review.');
+        const chunkIndices = indices.slice(start, start + batchSize);
+        const latestBefore = current.current;
+        const attempts = chunkIndices
+          .map(idx => latestBefore?.rows?.[idx])
+          .filter((row): row is StockReviewRow & { attempt: StockReviewAttempt } =>
+            Boolean(row?.attempt && row.state === 'confirmation_pending'),
+          )
+          .map(row => row.attempt);
+        if (attempts.length === 0) continue;
+        try {
+          const results = await submitStockReviewBatch(scope, attempts);
+          if (!sameAccount()) throw new Error('The signed-in account changed. Reopen this review.');
+          accept(await recordStockExecutionBatch(scope, current.current!, results));
+        } catch {
+          // Fall back to row-by-row execution for this chunk so any completed row is preserved cleanly.
+          for (const index of chunkIndices) {
+            if (!sameAccount()) throw new Error('The signed-in account changed. Reopen this review.');
+            try { await execute(index); }
+            catch (cause) {
+              if (!sameAccount()) throw cause;
+              const latest = current.current;
+              if (latest?.rows) accept(await saveStockReview(scope, latest, latest.rows.map((row, rowIndex) => rowIndex === index
+                ? { ...row, error: 'Receipt confirmation pending. Check its original status before retrying.' } : row)));
+            }
+          }
+        }
+      }
+    } else {
+      for (const index of indices) {
+        if (!sameAccount()) throw new Error('The signed-in account changed. Reopen this review.');
+        try { await execute(index); }
+        catch (cause) {
+          if (!sameAccount()) throw cause;
+          const latest = current.current;
+          if (latest?.rows) accept(await saveStockReview(scope, latest, latest.rows.map((row, rowIndex) => rowIndex === index
+            ? { ...row, error: 'Receipt confirmation pending. Check its original status before retrying.' } : row)));
+        }
+      }
+    }
+
+    // Automatically close the review once every row is saved or resolved so the owner
+    // can immediately receive another stock list without manually clicking "Close review".
+    const finalDraft = current.current;
+    if (sameAccount() && onReviewAutoClosed && finalDraft && isStockReviewFullyDone(finalDraft)) {
+      try {
+        await clearStockReview(scope, finalDraft);
+        if (sameAccount()) {
+          setAutoClosed(true);
+          onReviewAutoClosed(finalDraft.job);
+        }
+      } catch {
+        // Non-fatal: completed receipts are already committed; owner can still close manually if needed.
       }
     }
   });
@@ -796,6 +983,25 @@ function StockReceivingReviewForAccount({
     {row.error && <p role="alert" className={styles.rowError}>{row.error}</p>}
     {row.changes?.map(change => <p key={change.field} className={styles.rowError}>{change.field}: {copy('Reviewed')} {display(change.reviewed)} → {copy('Current')} {display(change.current)}. {copy('Check the proposed row above and review again.')}</p>)}
   </>;
+  const applyBulkMarkup = (percent: number): number => {
+    if (actionsLocked || working.current || !sameAccount()) return 0;
+    const updates = new Map<string, RowCorrections>();
+    for (const row of rows) {
+      if (
+        row.state === 'draft' &&
+        !row.resolution &&
+        row.mode === 'new' &&
+        !validCost(row.sellingPrice) &&
+        validCost(row.unitCost) &&
+        Number(row.unitCost) > 0
+      ) {
+        const selling = Math.min(9_999_999_999.99, Number((Number(row.unitCost) * (1 + percent / 100)).toFixed(2)));
+        updates.set(row.receiptId, { sellingPrice: selling.toFixed(2) });
+      }
+    }
+    if (updates.size === 0) return 0;
+    return editRows(updates, true) ? updates.size : 0;
+  };
   const selectionTotal = selected.reduce((sum, row) => sum + (lineTotalMinor(row.quantity, row.unitCost) ?? BigInt(0)), BigInt(0));
   const sourceReference = (index: number) => draft?.sourceRows[index]?.source_reference || `${copy('Source row')} ${index + 1}`;
   const resolveDuplicate = (target: StockReviewRow, targetIndex: number, donor: StockReviewRow, kind: DuplicateResolution['kind']) => {
@@ -861,7 +1067,7 @@ function StockReceivingReviewForAccount({
     </div>
   </div>;
 
-  return <section className={styles.review} aria-label={copy('Review stock receiving')}>
+  return <MotionConfig reducedMotion="user"><section className={styles.review} aria-label={copy('Review stock receiving')}>
     <header className={styles.heading}>
       <div><h1 ref={heading} tabIndex={-1}>{copy(title)}</h1><p>{copy(subtitle)}</p></div>
       {onBackToOverview && stage !== 'result' && <Button variant="ghost" className={styles.back} disabled={navigationLocked} onClick={navigateBack}>
@@ -945,25 +1151,44 @@ function StockReceivingReviewForAccount({
                 <p>{completedCount} {copy('confirmed')} · {pendingCount} {copy('awaiting confirmation')}</p>
                 <Button variant="outline" disabled={navigationLocked} onClick={() => setEditingRemaining(false)}>{copy('View receipt summary')}</Button>
               </div>}
-              <div className={styles.toolbar}>
-                <div role="group" aria-label={copy('Filter stock review items')} className={styles.filters}>
-                  {([{ key: 'all', name: 'All items', count: rows.length }, { key: 'ready', name: 'Ready', count: readyRows.length },
-                    { key: 'attention', name: 'To check', count: needsAttention.length }] as const).map(item =>
-                    <Button key={item.key} type="button" variant="ghost" aria-pressed={currentFilter === item.key} onClick={() => {
-                      setFilter(item.key); setPage(0); setEditor(null);
-                    }}>
-                      {copy(item.name)} <span>{item.count}</span>
-                    </Button>)}
-                </div>
-                <Button variant="ghost" aria-describedby={bulk ? 'stock-ready-selection-scope' : undefined} disabled={locked || correctionError || readyRows.length === 0} onClick={() => {
+              <StockStagingToolbar
+                scope={scope}
+                rows={rows}
+                counts={{
+                  all: rows.length,
+                  attention: needsAttention.length,
+                  missing_price: missingPriceRows.length,
+                  duplicates: duplicateFilterRows.length,
+                  ready: readyRows.length,
+                }}
+                currentFilter={currentFilter}
+                onFilterChange={next => {
+                  setFilter(next);
+                  setPage(0);
+                  setEditor(null);
+                }}
+                readyCount={readyRows.length}
+                onSelectReady={() => {
                   if (working.current || !sameAccount()) return;
-                  setSelectedIds(readyRows.map(row => row.receiptId)); setPhysicalReceived(false);
-                }}><Check aria-hidden="true" />{copy('Select ready')}</Button>
-              </div>
+                  setSelectedIds(readyRows.map(row => row.receiptId));
+                  setPhysicalReceived(false);
+                }}
+                selectReadyDisabled={locked || correctionError}
+                selectReadyDescribedBy={bulk ? 'stock-ready-selection-scope' : undefined}
+                bulk={bulk}
+                searchQuery={query}
+                onSearchQueryChange={next => {
+                  setQuery(next);
+                  setPage(0);
+                  setEditor(null);
+                }}
+                isOnline={isOnline}
+                locked={actionsLocked}
+                defaultWarehouseId={rows.find(r => r.warehouseId)?.warehouseId || warehouses.find(w => w.is_main)?.id || warehouses[0]?.id}
+                onApplyBulkMarkup={applyBulkMarkup}
+                onMarketPricesLoaded={results => setMarketPricesByReceiptId(prev => ({ ...prev, ...results }))}
+              />
               {bulk && <p id="stock-ready-selection-scope" className={styles.rowSummary}>{copy('Select ready includes ready items across all pages.')}</p>}
-              {bulk && <label className={styles.reviewSearch}>{copy('Find an item by name or SKU')}
-                <Input type="search" value={query} onChange={event => { setQuery(event.target.value); setPage(0); setEditor(null); }} />
-              </label>}
               {bulk && reviewActions}
               {chatUndoState && (
                 <div
@@ -1021,9 +1246,29 @@ function StockReceivingReviewForAccount({
                     : row.state === 'saved' ? 'Stock saved' : row.state !== 'draft' ? 'Receipt confirmation pending'
                     : !eligible(row) || row.error ? (matchNeeded ? 'Check product' : 'Check values') : 'Ready to review';
                   const isChatHighlighted = chatUndoState?.highlightedIndices.includes(index) ?? false;
-                  return <article key={row.receiptId}
+                  const isNewlyArrived = newlyArrivedIds.has(row.receiptId);
+                  const fuzzyMatch = fuzzyMatchById.get(row.receiptId);
+                  const missingPhotoUnit = draft?.source?.kind === 'image' && !printedUnit;
+                  const needsPhotoUnitConfirm = missingPhotoUnit && row.state === 'draft' && !row.resolution && (
+                    (row.mode === 'new' && !STOCK_UNITS.some(u => u === row.stockUnit)) ||
+                    (row.mode === 'existing' && Boolean(product) && !confirmedPhotoUnits.has(row.receiptId))
+                  );
+                  const inlineMarginPercent =
+                    validCost(row.unitCost) && validCost(row.sellingPrice) && Number(row.sellingPrice) > 0
+                      ? ((Number(row.sellingPrice) - Number(row.unitCost)) / Number(row.sellingPrice)) * 100
+                      : null;
+                  const marketSuggestion = marketPricesByReceiptId[row.receiptId];
+                  const suggestedMarginPercent =
+                    marketSuggestion?.suggestedPriceNgn && validCost(row.unitCost) && marketSuggestion.suggestedPriceNgn > 0
+                      ? ((marketSuggestion.suggestedPriceNgn - Number(row.unitCost)) / marketSuggestion.suggestedPriceNgn) * 100
+                      : null;
+                  return <motion.article key={row.receiptId}
+                    initial={isNewlyArrived ? { opacity: 0, y: 10 } : false}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.22 }}
                     className={`${styles.item}${isChatHighlighted ? ' ring-2 ring-[var(--c-primary)] bg-[color-mix(in_oklch,var(--c-primary)_5%,var(--c-surface))]' : ''}`}
                     data-attention={attention}
+                    data-newly-arrived={isNewlyArrived ? 'true' : undefined}
                     data-chat-highlighted={isChatHighlighted ? 'true' : undefined}
                     onFocus={() => setFocusedRow(row.receiptId)} onBlur={event => {
                       if (!event.currentTarget.contains(event.relatedTarget)) setFocusedRow(null);
@@ -1042,9 +1287,85 @@ function StockReceivingReviewForAccount({
                       </label> : <span className={styles.itemSymbol}>{row.state === 'saved' ? <Check aria-hidden="true" /> : <Clock3 aria-hidden="true" />}</span>}
                       <div className={styles.itemName}><h2>{name}</h2><p>{row.state === 'draft' && row.mode === 'new'
                         ? copy('New product') : sku || copy('Product match needed')}</p></div>
+                      {isNewlyArrived && <span className={styles.pill}>{copy('Live haul')}</span>}
                       {isChatHighlighted && <span className={styles.pill}>{copy('Edited in chat')}</span>}
                       <span className={styles.pill} data-tone={row.state === 'saved' ? 'success' : attention || row.state !== 'draft' ? 'warning' : undefined}>{copy(label)}</span>
                     </div>
+
+                    {fuzzyMatch && row.state === 'draft' && !row.resolution && (
+                      <div data-testid="fuzzy-match-banner" className={styles.fuzzyBanner}>
+                        <div className="min-w-0 flex-1">
+                          <strong className="block text-[var(--c-text)]">
+                            {copy('Possible catalog match')} ({Math.round(fuzzyMatch.score * 100)}%)
+                          </strong>
+                          <span className="text-xs text-[var(--c-textMuted)]">
+                            {fuzzyMatch.product.name} · {fuzzyMatch.product.sku} ({copy(fuzzyMatch.product.stock_unit)})
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={locked}
+                            onClick={() => {
+                              const nextUnit = fuzzyMatch.product.stock_unit;
+                              const shouldClearQuantities =
+                                Boolean(printedUnit && nextUnit !== printedUnit) ||
+                                Boolean(draft?.source?.kind === 'image' && unit && nextUnit !== unit);
+                              edit(
+                                row.receiptId,
+                                {
+                                  ...(shouldClearQuantities ? { quantity: '', unitCost: '', zeroConfirmed: false } : {}),
+                                  mode: 'existing',
+                                  productId: fuzzyMatch.product.id,
+                                },
+                                true,
+                              );
+                            }}
+                            className="min-h-11"
+                          >
+                            Did you mean {fuzzyMatch.product.name}? — Match existing
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={locked}
+                            onClick={() =>
+                              setDismissedFuzzyIds(prev => new Set([...prev, row.receiptId]))
+                            }
+                            className="min-h-11"
+                          >
+                            {copy('Keep as new')}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
+                    {needsPhotoUnitConfirm && (
+                      <div data-testid="confirm-unit-banner" className={styles.confirmUnitBanner}>
+                        <span>
+                          <strong>{copy('Confirm unit')}:</strong>{' '}
+                          {row.mode === 'existing' && product
+                            ? `${copy('Photo omitted the unit. Confirm these numbers are in')} ${copy(product.stock_unit)}.`
+                            : copy('Photo omitted the unit. Choose the stock unit below (quantity and cost were preserved).')}
+                        </span>
+                        {row.mode === 'existing' && product && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={locked}
+                            onClick={() =>
+                              setConfirmedPhotoUnits(prev => new Set([...prev, row.receiptId]))
+                            }
+                            className="min-h-11"
+                          >
+                            Confirm unit ({copy(product.stock_unit)})
+                          </Button>
+                        )}
+                      </div>
+                    )}
 
                     {row.state === 'draft' && !editing && !row.resolution && <div className={styles.rowSummary}>
                       <span>{sourceReference(index)} · {row.quantity || '—'} {unit && copy(unit)} · {total === null ? '—' : money(total)}</span>
@@ -1071,7 +1392,8 @@ function StockReceivingReviewForAccount({
                             onChange={event => {
                               const choice = event.target.value;
                               const nextUnit = choice === '__new__' ? row.stockUnit : productById.get(choice)?.stock_unit;
-                              const corrections = (printedUnit || draft?.source?.kind === 'image') && nextUnit !== unit
+                              const shouldClearQuantities = (printedUnit || (draft?.source?.kind === 'image' && unit)) && nextUnit !== unit;
+                              const corrections = shouldClearQuantities
                                 ? { quantity: '', unitCost: '', zeroConfirmed: false } : {};
                               edit(row.receiptId, choice === '__new__' ? { ...corrections, mode: 'new', productId: '', newSku: row.newSku.trim() || internalSku(row.receiptId) }
                                 : { ...corrections, mode: 'existing', productId: choice }, true);
@@ -1099,7 +1421,7 @@ function StockReceivingReviewForAccount({
                           </>}
                         </div>
                       </details>
-                      {unitNeedsCheck && <p className={styles.rowError}>{copy('Check the pack size. Enter the quantity and buying cost in the selected stock unit.')}</p>}
+                      {unitNeedsCheck && !(draft?.source?.kind === 'image' && !printedUnit) && <p className={styles.rowError}>{copy('Check the pack size. Enter the quantity and buying cost in the selected stock unit.')}</p>}
                       <div className={styles.itemFields}>
                         <label>{copy('Quantity physically received')}
                           <span className={styles.inputUnit}><Input disabled={locked} type="number" inputMode="numeric" min="1" max="2147483647" step="1" value={row.quantity}
@@ -1110,8 +1432,78 @@ function StockReceivingReviewForAccount({
                           <span className={styles.inputUnit}><span>₦</span><Input disabled={locked} type="number" inputMode="decimal" min="0" max="9999999999.99" step="0.01" value={row.unitCost}
                             onChange={event => edit(row.receiptId, { unitCost: event.target.value, zeroConfirmed: false })} onBlur={flushCorrections} /></span>
                         </label>
-                        <div className={styles.lineTotal}><span>{copy('Line total')}</span><strong>{total === null ? '—' : money(total)}</strong></div>
+                        <div className={styles.lineTotal}>
+                          <span>{copy('Line total')}</span>
+                          <strong>{total === null ? '—' : money(total)}</strong>
+                          {inlineMarginPercent !== null && (
+                            <span
+                              data-testid="row-margin-preview"
+                              className={styles.marginBadge}
+                              data-tone={inlineMarginPercent < 0 ? 'danger' : inlineMarginPercent < 10 ? 'warn' : 'good'}
+                            >
+                              {copy('Margin')} {inlineMarginPercent.toFixed(1)}%
+                            </span>
+                          )}
+                        </div>
                       </div>
+                      {marketSuggestion && row.mode === 'new' && (
+                        <div data-testid="row-market-suggestion" className={styles.marketSuggestionBox}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[var(--c-text)]">
+                                <Sparkles className="size-3.5 text-[var(--c-primary)]" aria-hidden="true" />
+                                {marketSuggestion.suggestedPriceNgn !== null ? (
+                                  <span className="tt-tabular">
+                                    {copy('Suggested selling price')}: ₦
+                                    {marketSuggestion.suggestedPriceNgn.toLocaleString('en-NG', {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    })}
+                                  </span>
+                                ) : (
+                                  <span>{copy('No online market offer found')}</span>
+                                )}
+                                {suggestedMarginPercent !== null && (
+                                  <span
+                                    className={styles.marginBadge}
+                                    data-tone={suggestedMarginPercent < 0 ? 'danger' : suggestedMarginPercent < 10 ? 'warn' : 'good'}
+                                  >
+                                    {suggestedMarginPercent.toFixed(1)}% {copy('margin')}
+                                  </span>
+                                )}
+                              </div>
+                              {marketSuggestion.offers[0] && (
+                                <p className="text-xs text-[var(--c-textMuted)]">
+                                  {marketSuggestion.offers[0].seller} · {marketSuggestion.offers[0].observedDate}
+                                  {marketSuggestion.rangeLowNgn !== null && marketSuggestion.rangeHighNgn !== null
+                                    ? ` · Range ₦${marketSuggestion.rangeLowNgn.toLocaleString('en-NG')}–₦${marketSuggestion.rangeHighNgn.toLocaleString('en-NG')}`
+                                    : ''}
+                                </p>
+                              )}
+                              <p className="text-xs text-[var(--c-textMuted)]">{marketSuggestion.note}</p>
+                              <p className="text-[11px] text-[var(--c-textMuted)]">{marketSuggestion.disclaimer}</p>
+                            </div>
+                            {marketSuggestion.suggestedPriceNgn !== null && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                disabled={locked}
+                                onClick={() =>
+                                  edit(
+                                    row.receiptId,
+                                    { sellingPrice: marketSuggestion.suggestedPriceNgn!.toFixed(2) },
+                                    true,
+                                  )
+                                }
+                                className="min-h-11 shrink-0"
+                              >
+                                <Check className="size-3.5" aria-hidden="true" />
+                                {copy('Accept')}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      )}
                       {row.unitCost.trim() !== '' && Number(row.unitCost) === 0 && <label className={styles.check}><input type="checkbox" disabled={locked}
                         checked={row.zeroConfirmed} onChange={event => edit(row.receiptId, { zeroConfirmed: event.target.checked }, true)} />{copy('Confirm this stock really has zero buying cost')}</label>}
                       {fieldIssues.length > 0 && <ul className={styles.rowError}>{fieldIssues.map(issue => <li key={issue}>{copy(issue)}</li>)}</ul>}
@@ -1164,7 +1556,7 @@ function StockReceivingReviewForAccount({
                         </DialogContent>
                       </Dialog>}
                     </footer>
-                  </article>;
+                  </motion.article>;
                 })}
               </div>
               {!bulk && reviewActions}
@@ -1231,7 +1623,9 @@ function StockReceivingReviewForAccount({
             : draft?.pendingApproval ? 'Approval confirmation pending. No additional stock will be submitted until its original approval is found.'
             : pendingCount ? 'Check the original operation before trying again.'
             : remainingCount ? 'Any confirmed items are preserved. Review the remaining items when you are ready.'
-            : 'Track Kasuwa confirmed receipt of the selected items.')}</p>
+            : autoClosed
+              ? 'All selected items were saved to your inventory and this review has been closed automatically. You can start a new stock intake right away.'
+              : 'Track Kasuwa confirmed receipt of the selected items.')}</p>
         </header>
         <dl className={styles.resultCounts}>
           <div><dt>{copy('items saved')}</dt><dd>{completedCount}</dd></div>
@@ -1281,12 +1675,20 @@ function StockReceivingReviewForAccount({
           {remainingCount > 0 && !draft?.pendingApproval && <Button variant={pendingCount ? 'outline' : 'default'} disabled={navigationLocked} onClick={() => { setFilter(null); setPage(0); setEditingRemaining(true); }}>
             {copy('Review remaining items')}<ArrowRight aria-hidden="true" />
           </Button>}
-          {onBackToOverview && <Button variant={pendingCount || remainingCount || draft?.pendingApproval ? 'outline' : 'default'} disabled={navigationLocked} onClick={navigateBack}>{copy('Back to overview')}</Button>}
+          {remainingCount === 0 && pendingCount === 0 && !draft?.pendingApproval && onStartNewStockIntake && (
+            <Button variant="default" disabled={navigationLocked} onClick={onStartNewStockIntake}>
+              {copy('Receive another stock list')}<ArrowRight aria-hidden="true" />
+            </Button>
+          )}
+          {remainingCount === 0 && pendingCount === 0 && !draft?.pendingApproval && (
+            <Link className={styles.manual} href="/inventory">{copy('View inventory')}</Link>
+          )}
+          {onBackToOverview && <Button variant={pendingCount || remainingCount || draft?.pendingApproval || onStartNewStockIntake ? 'outline' : 'default'} disabled={navigationLocked} onClick={navigateBack}>{copy('Back to overview')}</Button>}
         </div>
         {draft && <details className={styles.resultSource}>
           <summary>{copy('Check against the source')}</summary><SourceEvidence draft={draft} />
         </details>}
       </section>}
     </>}
-  </section>;
+  </section></MotionConfig>;
 }

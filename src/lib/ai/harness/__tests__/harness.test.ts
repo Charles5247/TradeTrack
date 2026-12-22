@@ -3,10 +3,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { MockAIProvider } from '@/lib/ai/mock';
 import type { AIProvider, GeminiStepResponse } from '@/lib/ai/types';
 import { applyDraftPatchBundle, restoreDraftPatchUndo } from '@/lib/ai/harness/draft-patcher';
-import { containsSecretPattern, maybeCompactConversationMemory } from '@/lib/ai/harness/memory';
+import { containsSecretPattern, loadWorkingMemory, maybeCompactConversationMemory } from '@/lib/ai/harness/memory';
 import { buildAgentSystemInstruction, fenceUntrustedData } from '@/lib/ai/harness/prompt-fence';
 import { runAgentTurn } from '@/lib/ai/harness/runner';
 import { evaluateSafeArithmetic, simulateMathAndMargin } from '@/lib/ai/harness/sandbox';
+import { estimateGeminiCostUsd } from '@/lib/ai/harness/telemetry';
+import { executeAgentTool } from '@/lib/ai/harness/tools';
 import type { PendingDraftPatchBundle, WorkingMemoryState } from '@/lib/ai/harness/types';
 import type { StockReviewRow } from '@/lib/ai/stock-review-draft';
 
@@ -207,7 +209,9 @@ describe('memory secrets & compaction', () => {
               eq: () => ({
                 eq: () => ({
                   order: () => ({
-                    order: async () => ({ data: messages, error: null }),
+                    order: () => ({
+                      limit: async () => ({ data: messages.slice().reverse(), error: null }),
+                    }),
                   }),
                 }),
               }),
@@ -370,5 +374,227 @@ describe('runner (multi-step Gemini loop, cycle guard, budget cap, and mock pari
     expect(result.activeCanvas.type).toBe('analytics');
     expect(result.analyticsData).toBeDefined();
     expect(result.telemetry.toolsCalled).toContain('get_sales_analytics');
+  });
+});
+
+describe('Wave 1.5 harness hardening upgrades', () => {
+  it('excludes current userMessageId in loadWorkingMemory, keeps static prompt prefix invariant, and leaves zero-price margin undefined', async () => {
+    const zeroPrice = simulateMathAndMargin({ unitCost: 500, proposedSellingPrice: 0 });
+    expect(zeroPrice.grossMarginPercent).toBeUndefined();
+    expect(Object.is(zeroPrice.grossMarginPercent, null)).toBe(false);
+
+    const flashCost = estimateGeminiCostUsd({ inputTokens: 1_000_000, outputTokens: 1_000_000, thoughtTokens: 0 }, 'gemini-3.5-flash-lite');
+    const deepCost = estimateGeminiCostUsd({ inputTokens: 1_000_000, outputTokens: 1_000_000, thoughtTokens: 0 }, 'gemini-3.8-flash');
+    expect(deepCost).toBeGreaterThan(flashCost);
+    expect(estimateGeminiCostUsd({ inputTokens: 1000, outputTokens: 500, thoughtTokens: 0 }, 'mock')).toBe(0);
+
+    const p1 = buildAgentSystemInstruction({ activeCanvas: { type: 'empty' }, recentTurns: [], compactedSummary: null, merchantMemories: [] });
+    const p2 = buildAgentSystemInstruction({ activeCanvas: { type: 'analytics', preset: '7d', warehouseId: 'all' }, recentTurns: [], compactedSummary: 'Older turn', merchantMemories: [] });
+    expect(p1.split('--- DYNAMIC WORKSPACE CONTEXT ---')[0]).toBe(p2.split('--- DYNAMIC WORKSPACE CONTEXT ---')[0]);
+
+    const chain = (data: unknown[] = []) => ({
+      select: () => chain(data),
+      eq: () => chain(data),
+      order: () => chain(data),
+      limit: () => chain(data),
+      maybeSingle: async () => ({ data: { active_canvas: { type: 'empty' }, summary: null }, error: null }),
+      then: (resolve: (v: { data: unknown[]; error: null }) => void) => resolve({ data, error: null }),
+    });
+    const mockDb = {
+      from: (table: string) => {
+        if (table === 'ai_messages') {
+          return chain([
+            { id: 'msg-current', role: 'user', content: 'Check rice stock', created_at: '2026-12-17T12:01:00Z' },
+            { id: 'msg-prev-a', role: 'assistant', content: 'How can I help?', created_at: '2026-12-17T12:00:30Z' },
+            { id: 'msg-prev-u', role: 'user', content: 'Hello', created_at: '2026-12-17T12:00:00Z' },
+          ]);
+        }
+        return chain([]);
+      },
+    };
+    const wm = await loadWorkingMemory(mockDb as never, ORG, OWNER, CONV, { excludeMessageId: 'msg-current' });
+    expect(wm.recentTurns.map(t => t.content)).toEqual(['Hello', 'How can I help?']);
+  });
+
+  it('runs CSV attachment via 1-hop fast-path, parallelizes read-only tools, and handles AbortSignal cleanly', async () => {
+    const rpcCalls: Array<{ fn: string; args: unknown }> = [];
+    const emptyChain = (data: unknown[] = []) => ({
+      select: () => emptyChain(data),
+      eq: () => emptyChain(data),
+      not: () => emptyChain(data),
+      in: () => emptyChain(data),
+      order: () => emptyChain(data),
+      limit: () => emptyChain(data),
+      maybeSingle: async () => ({ data: data[0] ?? null, error: null }),
+      then: (resolve: (val: { data: unknown[]; error: null }) => void) => resolve({ data, error: null }),
+    });
+    const db = {
+      from: (table: string) => {
+        if (table === 'warehouses') return emptyChain([{ id: WH_1, name: 'Main', is_main: true }]);
+        if (table === 'products') {
+          return emptyChain([
+            { id: '50000000-0000-0000-0000-000000000001', name: 'Rice', sku: 'RICE', stock_unit: 'bag', selling_price: 50000, cost_price: 40000, status: 'active', medical_stock_managed: false },
+            { id: '50000000-0000-0000-0000-000000000002', name: 'MedItem', sku: 'MED', stock_unit: 'pack', selling_price: 1000, cost_price: 800, status: 'active', medical_stock_managed: true },
+          ]);
+        }
+        if (table === 'inventory') {
+          return emptyChain([
+            { id: 'i1', product_id: '50000000-0000-0000-0000-000000000001', warehouse_id: WH_1, quantity: 10, min_stock_level: 5 },
+            { id: 'i2', product_id: '50000000-0000-0000-0000-000000000002', warehouse_id: WH_1, quantity: 20, min_stock_level: 5 },
+          ]);
+        }
+        return emptyChain([]);
+      },
+      rpc: async (fn: string, args: unknown) => {
+        rpcCalls.push({ fn, args });
+        if (fn === 'reserve_ai_job') return { data: '90000000-0000-0000-0000-000000000001', error: null };
+        if (fn === 'record_ai_agent_run') return { data: 'run-1', error: null };
+        if (fn === 'search_ai_catalog') return { data: null, error: { code: 'PGRST202', message: 'Could not find the function' } };
+        return { data: null, error: null };
+      },
+    } as never;
+
+    // 1. Workflow Fast-Path (CSV attachment -> 0 LLM turns!)
+    const runToolStep = vi.fn();
+    const stagedEvents: unknown[] = [];
+    const deltas: string[] = [];
+    const fastProvider: AIProvider = {
+      name: 'gemini',
+      stub: false,
+      mapInventory: async () => [],
+      insights: async () => [],
+      runToolStep,
+    };
+    const fastResult = await runAgentTurn({
+      ctx: { db, organizationId: ORG, ownerId: OWNER, conversationId: CONV, providerName: 'gemini', model: 'gemini-3.5-flash-lite' },
+      provider: fastProvider,
+      userMessage: 'Import this CSV',
+      inputMode: 'file',
+      activeCanvas: { type: 'empty' },
+      attachment: { kind: 'csv', text: 'Product name,Quantity,Cost price\nRice,5,45000', fileName: 'haul.csv' },
+      onStagingRows: ev => stagedEvents.push(ev),
+      onTextDelta: chunk => deltas.push(chunk),
+    });
+    expect(runToolStep).not.toHaveBeenCalled();
+    expect(fastResult.createdStockJob?.rows).toHaveLength(1);
+    expect(stagedEvents).toHaveLength(1);
+    expect(deltas.join('')).toContain('1 item(s)');
+
+    // 2. get_inventory_snapshot excludes medical_stock_managed
+    const snap = await executeAgentTool('get_inventory_snapshot', {}, {
+      run: { db, organizationId: ORG, ownerId: OWNER, conversationId: CONV, providerName: 'mock', model: 'mock' },
+      provider: new MockAIProvider(),
+      workingMemory: { activeCanvas: { type: 'empty' }, recentTurns: [], compactedSummary: null, merchantMemories: [] },
+      state: { activeCanvas: { type: 'empty' }, memoriesChanged: false, intent: 'chat' },
+    });
+    expect(snap.ok).toBe(true);
+    if (snap.ok) {
+      const items = snap.data as Array<{ productName: string }>;
+      expect(items.map(i => i.productName)).toEqual(['Rice']);
+    }
+
+    // 3. AbortSignal returns aborted: true cleanly
+    const ac = new AbortController();
+    ac.abort();
+    const abortedProvider: AIProvider = {
+      name: 'gemini',
+      stub: false,
+      mapInventory: async () => [],
+      insights: async () => [],
+      runToolStep: async () => {
+        const e = new Error('Aborted');
+        e.name = 'AbortError';
+        throw e;
+      },
+    };
+    const abortedRes = await runAgentTurn({
+      ctx: { db, organizationId: ORG, ownerId: OWNER, conversationId: CONV, providerName: 'gemini', model: 'gemini-3.5-flash-lite' },
+      provider: abortedProvider,
+      userMessage: 'Hello',
+      inputMode: 'text',
+      activeCanvas: { type: 'empty' },
+      abortSignal: ac.signal,
+    });
+    expect(abortedRes.aborted).toBe(true);
+    expect(abortedRes.telemetry.outcome).toBe('aborted');
+
+    // 4. Naira -> kobo deterministic conversion in propose_inventory_update
+    const previewRpc = vi.fn(async (fn: string, args: Record<string, unknown>) => {
+      if (fn === 'preview_ai_inventory_update') {
+        return {
+          data: {
+            operationId: args.p_operation_id,
+            organizationId: ORG,
+            ownerId: OWNER,
+            conversationId: CONV,
+            status: 'previewed',
+            reviewDigest: 'a'.repeat(64),
+            requestedItems: [{ kind: 'selling_price_update', productId: '50000000-0000-0000-0000-000000000001', newSellingPriceMinor: 5250000 }],
+            previewItems: [{ kind: 'selling_price_update', productId: '50000000-0000-0000-0000-000000000001', productName: 'Rice', sku: 'RICE', stockUnit: 'bag', productVersion: '1', oldSellingPriceMinor: 5000000, newSellingPriceMinor: 5250000 }],
+            result: null,
+            expiresAt: '2026-12-18T00:00:00Z',
+            approvedAt: null,
+            executedAt: null,
+            createdAt: '2026-12-17T00:00:00Z',
+          },
+          error: null,
+        };
+      }
+      return { data: null, error: null };
+    });
+    const invToolRes = await executeAgentTool(
+      'propose_inventory_update',
+      { items: [{ kind: 'selling_price_update', productId: '50000000-0000-0000-0000-000000000001', newSellingPriceNgn: 52500 }] },
+      {
+        run: { db: { rpc: previewRpc } as never, organizationId: ORG, ownerId: OWNER, conversationId: CONV, providerName: 'gemini', model: 'gemini-3.5-flash-lite' },
+        provider: new MockAIProvider(),
+        workingMemory: { activeCanvas: { type: 'empty' }, recentTurns: [], compactedSummary: null, merchantMemories: [] },
+        state: { activeCanvas: { type: 'empty' }, memoriesChanged: false, intent: 'chat' },
+      },
+    );
+    expect(invToolRes.ok).toBe(true);
+    expect(previewRpc).toHaveBeenCalledWith(
+      'preview_ai_inventory_update',
+      expect.objectContaining({
+        p_items: [{ kind: 'selling_price_update', product_id: '50000000-0000-0000-0000-000000000001', new_selling_price_minor: 5250000 }],
+      }),
+    );
+
+    // 5. propose_stock_intake accepts extra keys (warehouseId) and structured items or userMessage fallback
+    const intakeWithExtras = await executeAgentTool(
+      'propose_stock_intake',
+      {
+        warehouseId: WH_1,
+        warehouseName: 'Main',
+        items: [
+          { name: 'Indomie Onion 70g', quantity: 5, unitCost: 8500, stockUnit: 'carton' },
+          { name: 'Peak Milk 400g', quantity: 12, unitCost: 1850, stockUnit: 'tin' },
+        ],
+      },
+      {
+        run: { db, organizationId: ORG, ownerId: OWNER, conversationId: CONV, providerName: 'gemini', model: 'gemini-3.5-flash-lite' },
+        provider: new MockAIProvider(),
+        workingMemory: { activeCanvas: { type: 'empty' }, recentTurns: [], compactedSummary: null, merchantMemories: [] },
+        userMessage: 'I bought 5 cartons Indomie and 12 tins Peak Milk',
+        state: { activeCanvas: { type: 'empty' }, memoriesChanged: false, intent: 'chat' },
+      },
+    );
+    expect(intakeWithExtras.ok).toBe(true);
+    if (intakeWithExtras.ok) {
+      expect((intakeWithExtras.data as { rowCount: number }).rowCount).toBe(2);
+    }
+
+    const intakeFallbackText = await executeAgentTool(
+      'propose_stock_intake',
+      { warehouseId: WH_1 },
+      {
+        run: { db, organizationId: ORG, ownerId: OWNER, conversationId: CONV, providerName: 'mock', model: 'mock' },
+        provider: new MockAIProvider(),
+        workingMemory: { activeCanvas: { type: 'empty' }, recentTurns: [], compactedSummary: null, merchantMemories: [] },
+        userMessage: 'Indomie 5 8500',
+        state: { activeCanvas: { type: 'empty' }, memoriesChanged: false, intent: 'chat' },
+      },
+    );
+    expect(intakeFallbackText.ok).toBe(true);
   });
 });

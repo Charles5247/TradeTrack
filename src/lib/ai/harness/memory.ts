@@ -17,6 +17,7 @@ const WORKING_TURN_LIMIT = 10;
 const COMPACTION_THRESHOLD_MESSAGES = 16;
 const COMPACTION_THRESHOLD_CHARS = 16_000;
 const COMPACTION_KEEP_RECENT = 8;
+const COMPACTION_QUERY_LIMIT = 60;
 const COMPACTED_SUMMARY_MAX_CHARS = 2_000;
 
 const SECRET_PATTERNS = [
@@ -106,16 +107,17 @@ export async function upsertMerchantMemory(
     .maybeSingle();
 
   if (!existing) {
-    const { count, error: countError } = await db
+    const { data: existingRows, error: countError } = await db
       .from('ai_merchant_memory')
-      .select('id', { count: 'exact', head: true })
+      .select('id')
       .eq('organization_id', organizationId)
-      .eq('user_id', ownerId);
+      .eq('user_id', ownerId)
+      .limit(MAX_MERCHANT_MEMORIES + 1);
 
     if (countError) {
       throw new AIApiError(503, 'AI_UNAVAILABLE', 'Could not save assistant preference.');
     }
-    if ((count ?? 0) >= MAX_MERCHANT_MEMORIES) {
+    if ((existingRows?.length ?? 0) >= MAX_MERCHANT_MEMORIES) {
       throw new AIApiError(400, 'MEMORY_LIMIT_REACHED', `You can save up to ${MAX_MERCHANT_MEMORIES} assistant preferences. Remove an old one first.`);
     }
   }
@@ -192,11 +194,13 @@ export async function loadWorkingMemory(
   ownerId: string,
   conversationId: string,
   options?: {
+    excludeMessageId?: string;
     pageContext?: { route: string; entityId?: string };
     activeCanvas?: CanvasViewState;
     openStockDraft?: OpenStockDraftSummary;
   },
 ): Promise<WorkingMemoryState> {
+  const fetchLimit = WORKING_TURN_LIMIT + (options?.excludeMessageId ? 2 : 0);
   const [convRes, messagesRes, memories] = await Promise.all([
     db
       .from('ai_conversations')
@@ -207,13 +211,13 @@ export async function loadWorkingMemory(
       .maybeSingle(),
     db
       .from('ai_messages')
-      .select('role,content,created_at')
+      .select('id,role,content,created_at')
       .eq('conversation_id', conversationId)
       .eq('organization_id', organizationId)
       .eq('user_id', ownerId)
       .order('created_at', { ascending: false })
       .order('id', { ascending: false })
-      .limit(WORKING_TURN_LIMIT),
+      .limit(fetchLimit),
     listMerchantMemory(db, organizationId, ownerId),
   ]);
 
@@ -226,7 +230,8 @@ export async function loadWorkingMemory(
         : options?.activeCanvas ?? { type: 'empty' };
 
   const recentTurns = (messagesRes.data ?? [])
-    .slice()
+    .filter(m => !options?.excludeMessageId || m.id !== options.excludeMessageId)
+    .slice(0, WORKING_TURN_LIMIT)
     .reverse()
     .map(m => ({
       role: m.role as 'user' | 'assistant' | 'system',
@@ -293,7 +298,7 @@ export async function maybeCompactConversationMemory(
   const [convRes, msgRes] = await Promise.all([
     db
       .from('ai_conversations')
-      .select('summary')
+      .select('summary,updated_at')
       .eq('id', conversationId)
       .eq('organization_id', organizationId)
       .eq('user_id', ownerId)
@@ -304,24 +309,30 @@ export async function maybeCompactConversationMemory(
       .eq('conversation_id', conversationId)
       .eq('organization_id', organizationId)
       .eq('user_id', ownerId)
-      .order('created_at', { ascending: true })
-      .order('id', { ascending: true }),
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(COMPACTION_QUERY_LIMIT),
   ]);
 
-  const rows = msgRes.data ?? [];
+  const rows = (msgRes.data ?? []).slice().reverse();
   const totalChars = rows.reduce((sum, r) => sum + (r.content?.length ?? 0), 0);
+  const existingSummary = convRes.data?.summary ?? null;
 
   if (rows.length <= COMPACTION_THRESHOLD_MESSAGES && totalChars <= COMPACTION_THRESHOLD_CHARS) {
-    return { compacted: false, summary: convRes.data?.summary ?? null };
+    return { compacted: false, summary: existingSummary };
   }
 
   const cutoffIndex = Math.max(0, rows.length - COMPACTION_KEEP_RECENT);
   if (cutoffIndex === 0) {
-    return { compacted: false, summary: convRes.data?.summary ?? null };
+    return { compacted: false, summary: existingSummary };
   }
 
   const older = rows.slice(0, cutoffIndex);
-  const nextSummary = summarizeCompactedMessages(convRes.data?.summary ?? null, older);
+  const nextSummary = summarizeCompactedMessages(existingSummary, older);
+
+  if (existingSummary && nextSummary === existingSummary) {
+    return { compacted: false, summary: existingSummary };
+  }
 
   await db
     .from('ai_conversations')

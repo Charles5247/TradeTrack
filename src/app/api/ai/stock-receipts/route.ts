@@ -5,8 +5,9 @@ import { assertExpectedAccount } from '@/lib/auth/expected-account';
 import { sameRequestOrigin } from '@/lib/auth/same-origin';
 import {
   reviewActionSchema, reviewSnapshotSchema, serverReviewSchema,
-  selectionSchema, approvalSchema, executionSchema, stockReviewIdSchema,
+  selectionSchema, approvalSchema, executionSchema, batchExecutionSchema, stockReviewIdSchema,
 } from '@/lib/ai/stock-review-contract';
+import { retrySupabaseRpc } from '@/lib/ai/transient-retry';
 
 type ReviewFunction = 'get_ai_stock_review' | 'save_ai_stock_review' | 'preview_ai_stock_selection'
   | 'approve_ai_stock_selection' | 'execute_ai_stock_selection_row' | 'close_ai_stock_review';
@@ -162,7 +163,13 @@ async function context(request: Request) {
   const ctx = await apiContext(['business_owner']);
   assertExpectedAccount(request, ctx.profile);
   const rpc = async <Name extends ReviewFunction>(name: Name, args: Database['public']['Functions'][Name]['Args']) => {
-    const { data, error } = await ctx.db.rpc(name, args);
+    const idempotent = name === 'get_ai_stock_review'
+      || name === 'execute_ai_stock_selection_row'
+      || name === 'close_ai_stock_review'
+      || name === 'save_ai_stock_review';
+    const { data, error } = idempotent
+      ? await retrySupabaseRpc(async () => ctx.db.rpc(name, args), { maxRetries: 1, delayMs: 350 })
+      : await ctx.db.rpc(name, args);
     if (error) throw mapStockReviewRpcError(error);
     return data;
   };
@@ -203,6 +210,23 @@ export async function POST(request: Request) {
         return Response.json(executionSchema.parse(await rpc('execute_ai_stock_selection_row', {
           p_job_id: body.job, p_approval_id: body.approval_id, p_row_index: body.row_index,
         })));
+      case 'execute_reviewed_batch': {
+        const uniqueIndices = [...new Set(body.row_indices)];
+        const results: Array<z.infer<typeof executionSchema>> = [];
+        const concurrency = 4;
+        for (let i = 0; i < uniqueIndices.length; i += concurrency) {
+          const slice = uniqueIndices.slice(i, i + concurrency);
+          const chunk = await Promise.all(
+            slice.map(async rowIndex =>
+              executionSchema.parse(await rpc('execute_ai_stock_selection_row', {
+                p_job_id: body.job, p_approval_id: body.approval_id, p_row_index: rowIndex,
+              })),
+            ),
+          );
+          results.push(...chunk);
+        }
+        return Response.json(batchExecutionSchema.parse({ results }));
+      }
       case 'close_review':
         await rpc('close_ai_stock_review', { p_job_id: body.job, p_expected_revision: body.expected_revision });
         return Response.json({ closed: true });

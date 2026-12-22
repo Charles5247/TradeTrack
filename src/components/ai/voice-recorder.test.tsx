@@ -6,7 +6,7 @@ import { clearOfflineVoiceDrafts, hasPendingOfflineVoiceDrafts } from '@/lib/ai/
 import { VoiceRecorder } from './voice-recorder';
 
 class FakeMediaRecorder {
-  static isTypeSupported = vi.fn((mime: string) => mime === 'audio/webm;codecs=opus');
+  static isTypeSupported = vi.fn((mime: string): boolean => mime === 'audio/webm;codecs=opus');
   state: 'inactive' | 'recording' | 'paused' = 'inactive';
   mimeType: string;
   ondataavailable: ((event: { data: Blob }) => void) | null = null;
@@ -226,5 +226,83 @@ describe('VoiceRecorder', () => {
 
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('Microphone permission');
     expect(onError).toHaveBeenCalled();
+  });
+
+  it('sends voice-note.wav when mimeType is audio/wav and displays live browser captions during recording', async () => {
+    class WavMediaRecorder extends FakeMediaRecorder {
+      static override isTypeSupported = vi.fn((): boolean => false);
+      constructor(stream: MediaStream) {
+        super(stream, { mimeType: 'audio/wav' });
+        this.mimeType = 'audio/wav';
+      }
+    }
+    Object.defineProperty(globalThis, 'MediaRecorder', {
+      configurable: true,
+      writable: true,
+      value: WavMediaRecorder,
+    });
+
+    const recInstance = {
+      onresult: null as ((e: unknown) => void) | null,
+      onerror: null as ((e: unknown) => void) | null,
+      onend: null as (() => void) | null,
+      start: vi.fn(),
+      stop: vi.fn(),
+    };
+    const FakeSpeechRecognition = vi.fn(function () {
+      return recInstance;
+    });
+    (window as unknown as Record<string, unknown>).SpeechRecognition = FakeSpeechRecognition;
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          transcript: 'Add 10 bags of rice',
+          detectedLanguage: 'en',
+          durationMs: 1400,
+          empty: false,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    try {
+      await act(async () => {
+        root.render(
+          <VoiceRecorder
+            isOnline={true}
+            scope={SCOPE}
+            onTranscriptReady={vi.fn()}
+          />,
+        );
+      });
+
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('button[aria-label="Start voice recording"]')!.click();
+      });
+
+      await act(async () => {
+        recInstance?.onresult?.({
+          resultIndex: 0,
+          results: [{ isFinal: false, length: 1, 0: { transcript: 'Add 10 bags' } }],
+        });
+      });
+
+      expect(host.querySelector('[data-testid="voice-live-captions"]')?.textContent).toContain(
+        'Add 10 bags',
+      );
+
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('button[aria-label="Stop and transcribe"]')!.click();
+      });
+
+      const [, init] = fetchMock.mock.calls[0];
+      const formData = init?.body as FormData;
+      const uploaded = formData.get('audio') as File;
+      expect(uploaded).toBeInstanceOf(File);
+      expect(uploaded.name).toBe('voice-note.wav');
+    } finally {
+      delete (window as unknown as Record<string, unknown>).SpeechRecognition;
+    }
   });
 });

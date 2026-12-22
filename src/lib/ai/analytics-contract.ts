@@ -62,11 +62,36 @@ export interface AnalyticsKpis {
   uncostedUnits: number;
   costCoveragePercent: number;
   lowStockCount: number;
+  totalExpenses?: number;
+  expenseCount?: number;
+  netOperatingProfit?: number | null;
+  cashCollected?: number;
+  transferCollected?: number;
+  posTerminalCollected?: number;
+  splitUnallocated?: number;
   deltas: {
     netRevenuePercent: number | null;
     transactionCountPercent: number | null;
     grossProfitPercent: number | null;
   };
+}
+
+export interface AnalyticsExpenseCategorySummary {
+  category: string;
+  amount: number;
+  count: number;
+}
+
+export interface AnalyticsTransferSuggestion {
+  productId: string;
+  productName: string;
+  sku: string;
+  fromWarehouseId: string;
+  fromWarehouseName: string;
+  toWarehouseId: string;
+  toWarehouseName: string;
+  availableSurplus: number;
+  suggestedTransferQty: number;
 }
 
 export interface AnalyticsDailyPoint {
@@ -117,6 +142,7 @@ export interface AnalyticsLowStockItem {
 export interface BusinessAnalyticsResponse {
   period: { from: string; to: string; label: string; days: number };
   comparisonPeriod: { from: string; to: string } | null;
+  timezone?: 'Africa/Lagos';
   warehouses: AnalyticsWarehouseSummary[];
   selectedWarehouseId: string;
   kpis: AnalyticsKpis;
@@ -125,5 +151,7 @@ export interface BusinessAnalyticsResponse {
   topProducts: AnalyticsTopProduct[];
   slowProducts: AnalyticsSlowProduct[];
   lowStockItems: AnalyticsLowStockItem[];
+  expensesByCategory?: AnalyticsExpenseCategorySummary[];
+  transferSuggestions?: AnalyticsTransferSuggestion[];
   limitations: string[];
 }

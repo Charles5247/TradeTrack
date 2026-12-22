@@ -4,7 +4,8 @@ import { TranslatedText, useCopy } from '@/i18n/text';
 
 import React, { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Download, TrendingUp, Package, DollarSign, BarChart3 } from 'lucide-react';
+import { Download, TrendingUp, Package, DollarSign, BarChart3, AlertTriangle } from 'lucide-react';
+import { csvCell } from '@/lib/accounting/reconciliation';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -18,7 +19,7 @@ import {
   PieChart, Pie, Cell, Legend,
 } from 'recharts';
 import { createClient } from '@/lib/supabase/client';
-import { formatCurrency, formatDate } from '@/lib/utils/format';
+import { formatCurrency } from '@/lib/utils/format';
 import { downloadTablePDF } from '@/lib/pdf/table-pdf';
 import { AccessGuard } from '@/components/shared/access-guard';
 import { countsAsCompletedSale } from '@/lib/sales/effective-sale';
@@ -74,9 +75,29 @@ async function fetchReport(period: ReportPeriod, fromDate: string, toDate: strin
   const items = itemRows;
 
   const totalRevenue = sales.reduce((s, r) => s + r.total, 0);
-  const totalCost = items.reduce((s, i) => s + (i.cost_price || 0) * i.quantity, 0);
-  const grossProfit = totalRevenue - totalCost;
-  const profitMargin = totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : 0;
+  let costedUnits = 0;
+  let uncostedUnits = 0;
+  let costedRevenue = 0;
+  let totalCost = 0;
+  for (const item of items) {
+    const unitCost = typeof item.cost_price === 'number' && item.cost_price > 0 ? item.cost_price : null;
+    if (unitCost !== null) {
+      costedUnits += item.quantity;
+      costedRevenue += item.total;
+      totalCost += unitCost * item.quantity;
+    } else {
+      uncostedUnits += item.quantity;
+    }
+  }
+  const totalUnits = costedUnits + uncostedUnits;
+  const costCoveragePercent = totalUnits > 0 ? (costedUnits / totalUnits) * 100 : 100;
+  const grossProfit = costedUnits > 0 ? (uncostedUnits > 0 ? costedRevenue - totalCost : totalRevenue - totalCost) : null;
+  const profitMargin =
+    grossProfit !== null
+      ? (uncostedUnits > 0
+          ? (costedRevenue > 0 ? (grossProfit / costedRevenue) * 100 : 0)
+          : (totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : 0))
+      : null;
 
   // Top products
   const productMap: Record<string, { name: string; quantity: number; revenue: number }> = {};
@@ -118,6 +139,9 @@ async function fetchReport(period: ReportPeriod, fromDate: string, toDate: strin
       total_cost: totalCost,
       gross_profit: grossProfit,
       profit_margin: profitMargin,
+      costed_units: costedUnits,
+      uncosted_units: uncostedUnits,
+      cost_coverage_percent: costCoveragePercent,
       avg_sale: sales.length > 0 ? totalRevenue / sales.length : 0,
     },
     topProducts,
@@ -154,13 +178,14 @@ function ReportsPageInner() {
     if (!data?.topProducts) return;
     const headers = ['Product', 'Units Sold', 'Revenue'];
     const rows = data.topProducts.map((p) => [p.name, p.quantity, p.revenue]);
-    const csv = [headers, ...rows].map((r) => r.join(',')).join('\n');
-    const blob = new Blob([csv], { type: 'text/csv' });
+    const csv = [headers, ...rows].map((r) => r.map(csvCell).join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `report-${period}-${new Date().toISOString().split('T')[0]}.csv`;
     a.click();
+    URL.revokeObjectURL(url);
   };
 
   const exportPDF = () => {
@@ -168,8 +193,11 @@ function ReportsPageInner() {
     const headers = ['Product', 'Units Sold', 'Revenue'];
     const rows = data.topProducts.map((p) => [p.name, p.quantity, formatCurrency(p.revenue)]);
     const s = data.summary;
+    const marginText = s?.profit_margin !== null && s?.profit_margin !== undefined
+      ? ` · Profit margin ${s.profit_margin.toFixed(1)}%`
+      : '';
     const subtitle = s
-      ? `${s.total_transactions} transactions · Revenue ${formatCurrency(s.total_revenue)} · Profit margin ${s.profit_margin.toFixed(1)}%`
+      ? `${s.total_transactions} transactions · Revenue ${formatCurrency(s.total_revenue)}${marginText}`
       : undefined;
     downloadTablePDF({
       title: `Reports & Analytics — ${period.charAt(0).toUpperCase() + period.slice(1)}`,
@@ -216,9 +244,39 @@ function ReportsPageInner() {
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard label={copy("Total transactions")} value={summary?.total_transactions || 0} icon={BarChart3} loading={isLoading} />
         <StatCard label={copy("Total revenue")} value={formatCurrency(summary?.total_revenue || 0)} icon={DollarSign} loading={isLoading} />
-        <StatCard label={copy("Gross profit")} value={formatCurrency(summary?.gross_profit || 0)} icon={TrendingUp} loading={isLoading} />
-        <StatCard label={copy("Profit margin")} value={`${(summary?.profit_margin || 0).toFixed(1)}%`} icon={Package} loading={isLoading} />
+        <StatCard
+          label={copy("Gross profit")}
+          value={summary?.gross_profit === null ? '—' : formatCurrency(summary?.gross_profit || 0)}
+          icon={TrendingUp}
+          loading={isLoading}
+        />
+        <StatCard
+          label={copy("Profit margin")}
+          value={summary?.profit_margin === null ? '—' : `${(summary?.profit_margin || 0).toFixed(1)}%`}
+          icon={Package}
+          loading={isLoading}
+        />
       </div>
+
+      {!isLoading && (summary?.uncosted_units ?? 0) > 0 && (
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-foreground"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div>
+            {(summary?.costed_units ?? 0) === 0 ? (
+              <span>
+                Cost prices are missing for all {summary?.uncosted_units} sold unit(s) in this period. Gross profit and margin are hidden until buying costs are recorded.
+              </span>
+            ) : (
+              <span>
+                {summary?.uncosted_units} sold unit(s) have no recorded cost price ({(summary?.cost_coverage_percent ?? 0).toFixed(1)}% cost coverage). Gross profit and margin reflect costed items only.
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Charts */}
       <div className="grid gap-6 lg:grid-cols-2">
@@ -258,8 +316,7 @@ function ReportsPageInner() {
                     outerRadius={80}
                     dataKey="total"
                     nameKey="method"
-                    // @ts-ignore
-                    label={(props) => `${props.method} ${((props.percent ?? 0) * 100).toFixed(0)}%`}
+                    label={(props: { method?: string; percent?: number }) => `${props.method ?? ''} ${((props.percent ?? 0) * 100).toFixed(0)}%`}
                     labelLine={false}
                   >
                     {(data?.pmChartData || []).map((_, i) => (

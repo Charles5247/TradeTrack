@@ -27,13 +27,24 @@ import {
   type AudioCaptureSession,
   type OfflineVoiceDraft,
 } from '@/lib/ai/audio-capture';
+import {
+  isLiveSpeechSupported,
+  startLiveSpeech,
+  type LiveSpeechController,
+} from '@/lib/ai/live-speech';
+import { VoiceOrb } from '@/components/ai/voice-orb';
 import { transcribeResponseSchema, type DetectedAudioLanguage } from '@/lib/ai/transcribe-contract';
+
+export interface VoiceRecorderHandle {
+  start: () => void;
+}
 
 export interface VoiceRecorderProps {
   disabled?: boolean;
   isOnline: boolean;
   scope: { ownerId: string; organizationId: string };
   languageHint?: 'en' | 'pcm' | 'ha' | 'auto';
+  hideIdleMic?: boolean;
   onTranscriptReady: (result: {
     transcript: string;
     detectedLanguage: 'en' | 'pcm' | 'ha' | 'mixed' | 'unknown';
@@ -99,17 +110,22 @@ function getReducedMotionSnapshot(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-export function VoiceRecorder({
-  disabled = false,
-  isOnline,
-  scope,
-  languageHint = 'auto',
-  onTranscriptReady,
-  onQueuedOffline,
-  onError,
-  composerLeading,
-  composerTrailing,
-}: VoiceRecorderProps) {
+export const VoiceRecorder = React.forwardRef<VoiceRecorderHandle, VoiceRecorderProps>(
+  function VoiceRecorder(
+    {
+      disabled = false,
+      isOnline,
+      scope,
+      languageHint = 'auto',
+      hideIdleMic = false,
+      onTranscriptReady,
+      onQueuedOffline,
+      onError,
+      composerLeading,
+      composerTrailing,
+    },
+    ref,
+  ) {
   const [phase, setPhase] = React.useState<RecorderPhase>('idle');
   const supported = React.useSyncExternalStore(subscribeNoop, isAudioCaptureSupported, () => true);
   const reducedMotion = React.useSyncExternalStore(
@@ -119,6 +135,8 @@ export function VoiceRecorder({
   );
   const [elapsedMs, setElapsedMs] = React.useState(0);
   const [levels, setLevels] = React.useState<number[]>(() => Array.from({ length: BAR_COUNT }, () => 0.16));
+  const [liveInterim, setLiveInterim] = React.useState('');
+  const [liveFinals, setLiveFinals] = React.useState<string[]>([]);
   const [transcript, setTranscript] = React.useState('');
   const [detectedLanguage, setDetectedLanguage] = React.useState<DetectedAudioLanguage>('unknown');
   const [recordedDurationMs, setRecordedDurationMs] = React.useState(0);
@@ -128,6 +146,7 @@ export function VoiceRecorder({
   const [activeDraftId, setActiveDraftId] = React.useState<string | null>(null);
 
   const sessionRef = React.useRef<AudioCaptureSession | null>(null);
+  const liveSpeechRef = React.useRef<LiveSpeechController | null>(null);
   const rafRef = React.useRef<number | null>(null);
   const timerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const isOnlineRef = React.useRef(isOnline);
@@ -140,6 +159,30 @@ export function VoiceRecorder({
     scopeRef.current = scope;
     languageHintRef.current = languageHint;
   }, [isOnline, scope, languageHint]);
+
+  const stopLiveCaptions = React.useCallback(() => {
+    liveSpeechRef.current?.stop();
+    liveSpeechRef.current = null;
+  }, []);
+
+  const startLiveCaptions = React.useCallback(() => {
+    stopLiveCaptions();
+    if (!isOnlineRef.current || !isLiveSpeechSupported()) return;
+    const lang = languageHintRef.current === 'ha' ? 'ha-NG' : 'en-NG';
+    liveSpeechRef.current = startLiveSpeech({
+      lang,
+      continuous: true,
+      interimResults: true,
+      autoRestart: true,
+      onInterim: (text) => setLiveInterim(text),
+      onFinalSegment: (text) => {
+        if (text) {
+          setLiveFinals((prev) => [...prev, text]);
+          setLiveInterim('');
+        }
+      },
+    });
+  }, [stopLiveCaptions]);
 
   const stopLoops = React.useCallback(() => {
     if (rafRef.current !== null) {
@@ -170,10 +213,11 @@ export function VoiceRecorder({
   React.useEffect(() => {
     return () => {
       stopLoops();
+      stopLiveCaptions();
       sessionRef.current?.cancel();
       sessionRef.current = null;
     };
-  }, [stopLoops]);
+  }, [stopLiveCaptions, stopLoops]);
 
   const transcribeBlob = React.useCallback(
     async (blob: Blob, mimeType: string, durationMs: number, queuedDraftId?: string) => {
@@ -204,11 +248,16 @@ export function VoiceRecorder({
 
       try {
         const formData = new FormData();
-        const ext = mimeType.includes('mp4') || mimeType.includes('m4a')
-          ? 'm4a'
-          : mimeType.includes('ogg')
-            ? 'ogg'
-            : 'webm';
+        const lowerMime = mimeType.toLowerCase();
+        const ext = lowerMime.includes('wav')
+          ? 'wav'
+          : lowerMime.includes('mp4') || lowerMime.includes('m4a')
+            ? 'm4a'
+            : lowerMime.includes('ogg')
+              ? 'ogg'
+              : lowerMime.includes('mpeg') || lowerMime.includes('mp3')
+                ? 'mp3'
+                : 'webm';
         formData.append('audio', new File([blob], `voice-note.${ext}`, { type: mimeType }));
         formData.append('languageHint', languageHintRef.current);
 
@@ -281,6 +330,7 @@ export function VoiceRecorder({
   const handleAutoStop = React.useCallback(
     (result: { blob: Blob; mimeType: string; durationMs: number; autoStopReason?: AudioAutoStopReason }) => {
       stopLoops();
+      stopLiveCaptions();
       sessionRef.current = null;
       const reasonText =
         result.autoStopReason === 'size'
@@ -289,7 +339,7 @@ export function VoiceRecorder({
       setStatusMessage(reasonText);
       void transcribeBlob(result.blob, result.mimeType, result.durationMs);
     },
-    [stopLoops, transcribeBlob],
+    [stopLiveCaptions, stopLoops, transcribeBlob],
   );
 
   const startMeterLoops = React.useCallback(
@@ -314,10 +364,12 @@ export function VoiceRecorder({
     [reducedMotion, stopLoops],
   );
 
-  const handleStart = async () => {
+  const handleStart = React.useCallback(async () => {
     if (disabled) return;
     setErrorMessage(null);
     setStatusMessage(null);
+    setLiveInterim('');
+    setLiveFinals([]);
 
     if (!isAudioCaptureSupported()) {
       const msg = 'Voice recording is not supported in this browser. Type your message instead.';
@@ -331,6 +383,7 @@ export function VoiceRecorder({
         onAutoStop: handleAutoStop,
         onError: (err) => {
           stopLoops();
+          stopLiveCaptions();
           sessionRef.current = null;
           setPhase('idle');
           const msg = mapMicrophoneError(err);
@@ -342,13 +395,24 @@ export function VoiceRecorder({
       setElapsedMs(0);
       setPhase('recording');
       startMeterLoops(session);
+      startLiveCaptions();
     } catch (err) {
       const msg = mapMicrophoneError(err);
       setErrorMessage(msg);
       setPhase('idle');
       onError?.(msg);
     }
-  };
+  }, [disabled, handleAutoStop, onError, startLiveCaptions, startMeterLoops, stopLiveCaptions, stopLoops]);
+
+  React.useImperativeHandle(
+    ref,
+    () => ({
+      start: () => {
+        void handleStart();
+      },
+    }),
+    [handleStart],
+  );
 
   const handlePauseResume = () => {
     const session = sessionRef.current;
@@ -356,6 +420,7 @@ export function VoiceRecorder({
     if (phase === 'recording') {
       session.pause();
       stopLoops();
+      stopLiveCaptions();
       setElapsedMs(session.getElapsedMs());
       setLevels(STATIC_LEVELS.map((v) => v * 0.35));
       setPhase('paused');
@@ -363,14 +428,18 @@ export function VoiceRecorder({
       session.resume();
       setPhase('recording');
       startMeterLoops(session);
+      startLiveCaptions();
     }
   };
 
   const handleCancelRecording = () => {
     stopLoops();
+    stopLiveCaptions();
     sessionRef.current?.cancel();
     sessionRef.current = null;
     setElapsedMs(0);
+    setLiveInterim('');
+    setLiveFinals([]);
     setPhase('idle');
   };
 
@@ -378,6 +447,7 @@ export function VoiceRecorder({
     const session = sessionRef.current;
     if (!session) return;
     stopLoops();
+    stopLiveCaptions();
     sessionRef.current = null;
     try {
       const result = await session.stop();
@@ -440,6 +510,8 @@ export function VoiceRecorder({
   };
 
   const hasInlineComposer = Boolean(composerLeading || composerTrailing);
+  const avgLevel = levels.reduce((sum, val) => sum + val, 0) / Math.max(1, levels.length);
+  const liveCaptionText = [...liveFinals, liveInterim].filter(Boolean).join(' ').trim();
 
   const micButton = (
     <Button
@@ -464,7 +536,7 @@ export function VoiceRecorder({
 
   return (
     <div className="flex flex-col gap-2" data-testid="voice-recorder">
-      {phase === 'idle' && !hasInlineComposer && (
+      {phase === 'idle' && !hasInlineComposer && !hideIdleMic && (
         <div className="flex flex-wrap items-center gap-2">
           {micButton}
           {!supported && (
@@ -479,77 +551,94 @@ export function VoiceRecorder({
         <div
           role="region"
           aria-label="Voice recording in progress"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--c-border)] bg-[var(--c-surface)] px-3 py-2"
+          className="flex flex-col gap-2 rounded-2xl border border-[var(--c-border)] bg-[var(--c-surface)] px-3 py-2.5"
         >
-          <div className="flex min-w-0 flex-1 items-center gap-3">
-            <span
-              aria-hidden="true"
-              className={cn(
-                'h-2.5 w-2.5 shrink-0 rounded-full',
-                phase === 'recording' ? 'bg-[var(--c-danger)]' : 'bg-[var(--c-warn)]',
-                phase === 'recording' && !reducedMotion && 'animate-pulse',
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <VoiceOrb
+                size={28}
+                state={phase === 'paused' ? 'muted' : 'listening'}
+                level={avgLevel}
+                palette="cobalt"
+              />
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'h-2.5 w-2.5 shrink-0 rounded-full',
+                  phase === 'recording' ? 'bg-[var(--c-danger)]' : 'bg-[var(--c-warn)]',
+                  phase === 'recording' && !reducedMotion && 'animate-pulse',
+                )}
+              />
+              <div
+                aria-hidden="true"
+                className="flex h-7 items-center gap-0.5 overflow-hidden"
+                data-testid="voice-waveform"
+              >
+                {levels.map((level, index) => (
+                  <span
+                    key={index}
+                    className={cn(
+                      'w-1 rounded-full bg-[var(--c-primary)]',
+                      !reducedMotion && 'transition-[height] duration-100',
+                    )}
+                    style={{ height: `${Math.round(Math.max(0.16, level) * 24)}px` }}
+                  />
+                ))}
+              </div>
+              <span className="tt-tabular text-xs font-medium text-[var(--c-text)] whitespace-nowrap">
+                {formatDuration(elapsedMs)} / {formatDuration(MAX_AUDIO_DURATION_MS)}
+              </span>
+              {phase === 'paused' && (
+                <span className="text-xs font-medium text-[var(--c-warn-ink)]">Paused</span>
               )}
-            />
-            <div
-              aria-hidden="true"
-              className="flex h-7 items-center gap-0.5 overflow-hidden"
-              data-testid="voice-waveform"
-            >
-              {levels.map((level, index) => (
-                <span
-                  key={index}
-                  className={cn(
-                    'w-1 rounded-full bg-[var(--c-primary)]',
-                    !reducedMotion && 'transition-[height] duration-100',
-                  )}
-                  style={{ height: `${Math.round(Math.max(0.16, level) * 24)}px` }}
-                />
-              ))}
             </div>
-            <span className="tt-tabular text-xs font-medium text-[var(--c-text)] whitespace-nowrap">
-              {formatDuration(elapsedMs)} / {formatDuration(MAX_AUDIO_DURATION_MS)}
-            </span>
-            {phase === 'paused' && (
-              <span className="text-xs font-medium text-[var(--c-warn-ink)]">Paused</span>
-            )}
+
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-lg"
+                onClick={handlePauseResume}
+                aria-label={phase === 'recording' ? 'Pause recording' : 'Resume recording'}
+                className="min-h-11 min-w-11 rounded-full"
+              >
+                {phase === 'recording' ? (
+                  <Pause className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Play className="h-4 w-4" aria-hidden="true" />
+                )}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-lg"
+                onClick={handleCancelRecording}
+                aria-label="Cancel recording"
+                className="min-h-11 min-w-11 rounded-full text-[var(--c-textMuted)] hover:text-[var(--c-danger-ink)]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </Button>
+              <Button
+                type="button"
+                variant="default"
+                size="icon-lg"
+                onClick={() => void handleStopAndTranscribe()}
+                aria-label="Stop and transcribe"
+                className="min-h-11 min-w-11 rounded-full"
+              >
+                <Check className="h-4 w-4" aria-hidden="true" />
+              </Button>
+            </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-lg"
-              onClick={handlePauseResume}
-              aria-label={phase === 'recording' ? 'Pause recording' : 'Resume recording'}
-              className="min-h-11 min-w-11 rounded-full"
+          {liveCaptionText && (
+            <p
+              data-testid="voice-live-captions"
+              className="rounded-xl bg-[var(--c-surfaceAlt)] px-2.5 py-1.5 text-xs text-[var(--c-text)]"
             >
-              {phase === 'recording' ? (
-                <Pause className="h-4 w-4" aria-hidden="true" />
-              ) : (
-                <Play className="h-4 w-4" aria-hidden="true" />
-              )}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-lg"
-              onClick={handleCancelRecording}
-              aria-label="Cancel recording"
-              className="min-h-11 min-w-11 rounded-full text-[var(--c-textMuted)] hover:text-[var(--c-danger-ink)]"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </Button>
-            <Button
-              type="button"
-              variant="default"
-              size="icon-lg"
-              onClick={() => void handleStopAndTranscribe()}
-              aria-label="Stop and transcribe"
-              className="min-h-11 min-w-11 rounded-full"
-            >
-              <Check className="h-4 w-4" aria-hidden="true" />
-            </Button>
-          </div>
+              {liveCaptionText}
+            </p>
+          )}
         </div>
       )}
 
@@ -700,11 +789,11 @@ export function VoiceRecorder({
           )}
           <div className="flex items-end gap-2">
             {composerLeading}
-            {phase === 'idle' && micButton}
+            {phase === 'idle' && !hideIdleMic && micButton}
             {composerTrailing}
           </div>
         </>
       )}
     </div>
   );
-}
+});

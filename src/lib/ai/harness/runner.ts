@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { AIProvider, GeminiTokenUsage, GeminiTurnMessage, GeminiTurnPart } from '@/lib/ai/types';
+import type { AIProvider, AISpeedMode, GeminiTokenUsage, GeminiTurnMessage, GeminiTurnPart } from '@/lib/ai/types';
 import { GeminiRequestError } from '@/lib/ai/gemini-error';
+import { streamMockTextChunks } from '@/lib/ai/mock';
 import {
   loadWorkingMemory,
   maybeCompactConversationMemory,
@@ -15,6 +16,7 @@ import {
 import {
   executeAgentTool,
   GEMINI_TOOL_DECLARATIONS,
+  READ_ONLY_AGENT_TOOLS,
   TOOL_PROGRESS_LABELS,
   type ToolExecutionContext,
   type ToolMutableState,
@@ -22,11 +24,13 @@ import {
 import type {
   AgentRunContext,
   AgentStepEvent,
+  AgentToolName,
   AgentTurnResult,
   CanvasViewState,
   OpenStockDraftSummary,
   WorkingMemoryState,
 } from '@/lib/ai/harness/types';
+import type { ImportRow } from '@/lib/imports/preview';
 
 export interface RunAgentTurnInput {
   ctx: AgentRunContext;
@@ -36,14 +40,22 @@ export interface RunAgentTurnInput {
   activeCanvas: CanvasViewState;
   openStockDraft?: OpenStockDraftSummary;
   pageContext?: { route: string; entityId?: string };
+  excludeMessageId?: string;
+  speedMode?: AISpeedMode;
+  abortSignal?: AbortSignal;
+  liveHaulSegment?: boolean;
+  marketPriceLookup?: boolean;
   attachment?: {
-    kind: 'csv' | 'xlsx' | 'image';
+    kind: 'csv' | 'xlsx' | 'pdf' | 'image';
     text?: string;
     imageDataUrl?: string;
+    pdfDataUrl?: string;
     fileName?: string;
   };
   assistantMessageId?: string;
   onStep?: (event: AgentStepEvent) => void;
+  onTextDelta?: (chunk: string) => void;
+  onStagingRows?: (event: { jobId?: string; rows: ImportRow[]; mode?: 'replace' | 'append' }) => void;
 }
 
 function canonicalJson(value: unknown): string {
@@ -67,19 +79,132 @@ function formatNaira(amount: number): string {
   return `₦${amount.toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+function isAbortError(error: unknown, abortSignal?: AbortSignal): boolean {
+  if (abortSignal?.aborted) return true;
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function isPoCompareRequest(message: string): boolean {
+  return /\b(compare|purchase order|po\b|match.*order)\b/i.test(message);
+}
+
+async function runWorkflowFastPath(
+  input: RunAgentTurnInput,
+  toolCtx: ToolExecutionContext,
+  emitStep: (event: AgentStepEvent) => void,
+  markFirstTool: () => void,
+  toolsCalled: string[],
+): Promise<{ reply: string; intent: string; outcome: 'completed' | 'clarify'; stepCount: number }> {
+  let stepCount = 1;
+  const started = Date.now();
+  const label = TOOL_PROGRESS_LABELS.propose_stock_intake;
+  markFirstTool();
+  emitStep({ step: stepCount, maxSteps: MAX_STEPS, toolName: 'propose_stock_intake', label, status: 'running' });
+  toolsCalled.push('propose_stock_intake');
+
+  const sourceKind = input.attachment?.kind ?? 'text';
+  const intakeArgs: Record<string, unknown> = {
+    sourceKind,
+    append: Boolean(input.liveHaulSegment),
+  };
+  if (input.attachment?.text) {
+    intakeArgs.text = input.attachment.text;
+  } else if (!input.attachment) {
+    intakeArgs.text = input.userMessage;
+  }
+
+  const res = await executeAgentTool('propose_stock_intake', intakeArgs, toolCtx);
+  emitStep({
+    step: stepCount,
+    maxSteps: MAX_STEPS,
+    toolName: 'propose_stock_intake',
+    label,
+    status: res.ok ? 'completed' : 'failed',
+    durationMs: Date.now() - started,
+  });
+
+  if (!res.ok || !toolCtx.state.createdStockJob) {
+    return {
+      reply: res.ok ? 'No stock rows were found in that input.' : res.error,
+      intent: 'stock_intake',
+      outcome: 'clarify',
+      stepCount,
+    };
+  }
+
+  const { rows, append } = toolCtx.state.createdStockJob;
+
+  if (input.marketPriceLookup) {
+    const missingSell = rows
+      .map((r, idx) => ({ r, idx }))
+      .filter(({ r }) => !String(r.selling_price ?? '').trim() && String(r.name ?? '').trim())
+      .slice(0, 20);
+
+    if (missingSell.length > 0) {
+      stepCount++;
+      const priceStarted = Date.now();
+      const priceLabel = TOOL_PROGRESS_LABELS.search_market_price;
+      emitStep({ step: stepCount, maxSteps: MAX_STEPS, toolName: 'search_market_price', label: priceLabel, status: 'running' });
+      toolsCalled.push('search_market_price');
+
+      const priceRes = await executeAgentTool(
+        'search_market_price',
+        {
+          items: missingSell.map(({ r, idx }) => ({
+            clientKey: `row-${idx}`,
+            name: String(r.name ?? '').trim(),
+            stockUnit: String(r.stock_unit || r.source_unit || 'piece'),
+          })),
+        },
+        toolCtx,
+      );
+
+      emitStep({
+        step: stepCount,
+        maxSteps: MAX_STEPS,
+        toolName: 'search_market_price',
+        label: priceLabel,
+        status: priceRes.ok ? 'completed' : 'failed',
+        durationMs: Date.now() - priceStarted,
+      });
+    }
+  }
+
+  const missingPriceCount = rows.filter(r => !String(r.selling_price ?? '').trim()).length;
+  const sourceLabel = input.liveHaulSegment
+    ? 'Live Haul'
+    : input.attachment
+      ? input.attachment.kind.toUpperCase()
+      : 'your list';
+
+  const actionVerb = append ? 'Appended' : 'Prepared';
+  const priceNote = missingPriceCount > 0
+    ? ` ${missingPriceCount} item(s) still need a selling price before saving.`
+    : '';
+
+  return {
+    reply: `${actionVerb} ${rows.length} item(s) from ${sourceLabel} on the Stock Staging Board.${priceNote} Review quantities, units, and prices on the canvas before saving or receiving stock.`,
+    intent: 'stock_intake',
+    outcome: 'completed',
+    stepCount,
+  };
+}
+
 async function runMockAgentTurn(
   input: RunAgentTurnInput,
   workingMemory: WorkingMemoryState,
   toolCtx: ToolExecutionContext,
   emitStep: (event: AgentStepEvent) => void,
+  markFirstTool: () => void,
   toolsCalled: string[],
 ): Promise<{ reply: string; intent: string; outcome: 'completed' | 'clarify'; stepCount: number }> {
   const text = input.userMessage.trim();
   const lower = text.toLowerCase();
   let stepCount = 0;
 
-  const invokeTool = async (name: Parameters<typeof executeAgentTool>[0], args: Record<string, unknown>) => {
+  const invokeTool = async (name: AgentToolName, args: Record<string, unknown>) => {
     stepCount++;
+    markFirstTool();
     const started = Date.now();
     const label = TOOL_PROGRESS_LABELS[name];
     emitStep({ step: stepCount, maxSteps: MAX_STEPS, toolName: name, label, status: 'running' });
@@ -96,30 +221,7 @@ async function runMockAgentTurn(
     return res;
   };
 
-  // 1. Attachment-driven stock intake (CSV / XLSX / Photo)
-  if (input.attachment) {
-    const res = await invokeTool('propose_stock_intake', {
-      sourceKind: input.attachment.kind,
-      ...(input.attachment.text ? { text: input.attachment.text } : {}),
-    });
-    if (res.ok && toolCtx.state.createdStockJob) {
-      const count = toolCtx.state.createdStockJob.rows.length;
-      return {
-        reply: `I prepared a stock intake draft with ${count} item(s) from your ${input.attachment.kind.toUpperCase()} file. Review each row on the canvas before saving or receiving stock.`,
-        intent: 'stock_intake',
-        outcome: 'completed',
-        stepCount,
-      };
-    }
-    return {
-      reply: res.ok ? 'No stock rows were found in the file.' : res.error,
-      intent: 'stock_intake',
-      outcome: 'clarify',
-      stepCount,
-    };
-  }
-
-  // 2. Forget or save merchant memory
+  // 1. Forget or save merchant memory
   if (/^(remember|save preference|always use)\b/i.test(lower)) {
     const res = await invokeTool('save_merchant_memory', {
       category: lower.includes('warehouse') ? 'warehouse_default' : lower.includes('hausa') || lower.includes('pidgin') ? 'language_pref' : 'workflow_note',
@@ -136,7 +238,7 @@ async function runMockAgentTurn(
     };
   }
 
-  // 3. Patch open stock review draft (e.g., "change row 1 quantity to 10", "exclude row 2")
+  // 2. Patch open stock review draft (e.g., "change row 1 quantity to 10", "exclude row 2")
   if (workingMemory.openStockDraft && /\b(row\s+\d+|draft|exclude|deselect|include|select|warehouse)\b/i.test(lower)) {
     const qtyMatch = /(?:quantity|qty)\s+(?:to\s+)?(\d+)/i.exec(lower);
     const rowMatch = /row\s+(\d+)/i.exec(lower);
@@ -166,7 +268,7 @@ async function runMockAgentTurn(
     }
   }
 
-  // 4. Math & Margin simulation
+  // 3. Math & Margin simulation
   if (/\b(margin|markup|profit per|pack|carton.*units?|calculate)\b/i.test(lower) && /\d/.test(lower)) {
     const exprMatch = /(\d+(?:\.\d+)?\s*[+\-*/]\s*\d+(?:\.\d+)?(?:\s*[+\-*/]\s*\d+(?:\.\d+)?)*)/.exec(lower);
     const costMatch = /cost\s*(?:is|of|at|=)?\s*(?:₦|ngn)?\s*(\d+(?:\.\d+)?)/i.exec(lower);
@@ -191,10 +293,12 @@ async function runMockAgentTurn(
     }
   }
 
-  // 5. Inventory update proposal (adjust stock / reorder level / selling price)
+  // 4. Inventory update proposal (adjust stock / reorder level / selling price)
   if (/\b(adjust|damaged|expired|shrinkage|count|reorder|min(?:imum)?\s+stock|change\s+price|update\s+price|selling\s+price)\b/i.test(lower)) {
-    const catalogRes = await invokeTool('search_catalog', { query: text.split(/\s+/).slice(-1)[0] || 'a', limit: 5 });
-    const whRes = await invokeTool('list_warehouses', {});
+    const [catalogRes, whRes] = await Promise.all([
+      invokeTool('search_catalog', { query: text.split(/\s+/).slice(-1)[0] || 'a', limit: 5 }),
+      invokeTool('list_warehouses', {}),
+    ]);
     const products = catalogRes.ok ? ((catalogRes.data as { products: Array<{ id: string; name: string }> }).products ?? []) : [];
     const warehouses = whRes.ok ? (whRes.data as Array<{ id: string; name: string; isMain: boolean }>) : [];
     const matchedProd = products.find(p => lower.includes(p.name.toLowerCase())) ?? products[0];
@@ -228,7 +332,7 @@ async function runMockAgentTurn(
           items: [{
             kind: 'selling_price_update',
             productId: matchedProd.id,
-            newSellingPriceMinor: Math.round(qty * 100),
+            newSellingPriceNgn: qty,
           }],
         });
         if (res.ok) {
@@ -274,7 +378,7 @@ async function runMockAgentTurn(
     };
   }
 
-  // 6. Business analytics & slow/top/low stock queries
+  // 5. Business analytics & slow/top/low stock queries
   if (/\b(sales|revenue|profit|margin|analytics|report|today|week|month|slow|dead|low stock|restock|top selling|best selling|summary)\b/i.test(lower)) {
     const preset = lower.includes('7 day') || lower.includes('week')
       ? '7d'
@@ -309,7 +413,7 @@ async function runMockAgentTurn(
     }
   }
 
-  // 7. Stock intake from text/voice list (contains product + numbers, e.g. "Add 5 bags of Rice at 45000")
+  // 6. Stock intake from text/voice list (contains product + numbers, e.g. "Add 5 bags of Rice at 45000")
   if (/\b(add|receive|restock|stock|bag|bags|carton|cartons|crate|crates|mudu|tiya|pack|packs)\b/i.test(lower) && /\d/.test(lower)) {
     const res = await invokeTool('propose_stock_intake', {
       sourceKind: 'text',
@@ -325,11 +429,11 @@ async function runMockAgentTurn(
     }
   }
 
-  // 8. Fallback catalog lookup or helpful guidance
+  // 7. Fallback catalog lookup or helpful guidance
   const snapshotRes = await invokeTool('get_inventory_snapshot', {});
   const count = snapshotRes.ok && Array.isArray(snapshotRes.data) ? snapshotRes.data.length : 0;
   return {
-    reply: `I checked your business workspace (${count} inventory record(s) visible). Ask me to analyze sales & profit, draft stock intake from text/voice/CSV/photo, adjust stock with approval, or run margin math.`,
+    reply: `I checked your business workspace (${count} inventory record(s) visible). Ask me to analyze sales & profit, draft stock intake from text/voice/CSV/PDF/photo, adjust stock with approval, or run margin math.`,
     intent: 'chat',
     outcome: 'completed',
     stepCount,
@@ -342,10 +446,28 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
   const steps: AgentStepEvent[] = [];
   const toolsCalled: string[] = [];
   const cumulativeUsage: GeminiTokenUsage = { inputTokens: 0, outputTokens: 0, thoughtTokens: 0 };
+  let ttftMs: number | undefined;
+  let firstToolMs: number | undefined;
+  let partialReply = '';
 
   const emitStep = (event: AgentStepEvent) => {
     steps.push(event);
     input.onStep?.(event);
+  };
+
+  const emitDelta = (chunk: string) => {
+    if (!chunk) return;
+    if (ttftMs === undefined) {
+      ttftMs = Math.max(0, Date.now() - startedAt);
+    }
+    partialReply += chunk;
+    input.onTextDelta?.(chunk);
+  };
+
+  const markFirstTool = () => {
+    if (firstToolMs === undefined) {
+      firstToolMs = Math.max(0, Date.now() - startedAt);
+    }
   };
 
   const workingMemory = await loadWorkingMemory(
@@ -354,6 +476,7 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
     input.ctx.ownerId,
     input.ctx.conversationId,
     {
+      excludeMessageId: input.excludeMessageId,
       pageContext: input.pageContext,
       activeCanvas: input.activeCanvas,
       openStockDraft: input.openStockDraft,
@@ -370,7 +493,11 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
     run: input.ctx,
     provider: input.provider,
     workingMemory,
+    userMessage: input.userMessage,
     attachment: input.attachment,
+    liveHaulSegment: input.liveHaulSegment,
+    abortSignal: input.abortSignal,
+    onStagingRows: input.onStagingRows,
     state: mutableState,
   };
 
@@ -380,14 +507,26 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
   let stepCount = 0;
 
   try {
-    if (input.provider.stub || typeof input.provider.runToolStep !== 'function') {
-      const mockRes = await runMockAgentTurn(input, workingMemory, toolCtx, emitStep, toolsCalled);
+    const useFastPath =
+      Boolean(input.liveHaulSegment) ||
+      (Boolean(input.attachment) && !isPoCompareRequest(input.userMessage));
+
+    if (useFastPath) {
+      const fastRes = await runWorkflowFastPath(input, toolCtx, emitStep, markFirstTool, toolsCalled);
+      reply = fastRes.reply;
+      mutableState.intent = fastRes.intent;
+      outcome = fastRes.outcome;
+      stepCount = fastRes.stepCount;
+      await streamMockTextChunks(reply, emitDelta, input.abortSignal);
+    } else if (input.provider.stub || typeof input.provider.runToolStep !== 'function') {
+      const mockRes = await runMockAgentTurn(input, workingMemory, toolCtx, emitStep, markFirstTool, toolsCalled);
       reply = mockRes.reply;
       mutableState.intent = mockRes.intent;
       outcome = mockRes.outcome;
       stepCount = mockRes.stepCount;
+      await streamMockTextChunks(reply, emitDelta, input.abortSignal);
     } else {
-      const systemInstruction = buildAgentSystemInstruction(workingMemory);
+      const systemInstruction = buildAgentSystemInstruction(workingMemory, input.userMessage);
       const messages: GeminiTurnMessage[] = [];
 
       for (const turn of workingMemory.recentTurns) {
@@ -411,6 +550,11 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
         if (match) {
           currentParts.push({ type: 'image', mime_type: match[1], data: match[2] });
         }
+      } else if (input.attachment?.kind === 'pdf' && input.attachment.pdfDataUrl) {
+        const match = /^data:application\/pdf;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(input.attachment.pdfDataUrl);
+        if (match) {
+          currentParts.push({ type: 'document', mime_type: 'application/pdf', data: match[1] });
+        }
       } else if (input.attachment?.text) {
         currentParts.push({
           type: 'text',
@@ -424,6 +568,13 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
       let lastFingerprint: string | null = null;
 
       for (let step = 1; step <= MAX_STEPS; step++) {
+        if (input.abortSignal?.aborted) {
+          outcome = 'aborted';
+          errorCode = 'ABORTED';
+          reply = partialReply.trim();
+          break;
+        }
+
         stepCount = step;
         const reasoningStarted = Date.now();
         emitStep({
@@ -439,6 +590,9 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
           messages,
           tools: GEMINI_TOOL_DECLARATIONS,
           maxOutputTokens: 2500,
+          speedMode: input.speedMode,
+          abortSignal: input.abortSignal,
+          onTextDelta: input.onTextDelta ? emitDelta : undefined,
         });
 
         cumulativeUsage.inputTokens += stepResponse.usage.inputTokens;
@@ -454,7 +608,7 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
           durationMs: Date.now() - reasoningStarted,
         });
 
-        if (isTurnBudgetExceeded(cumulativeUsage)) {
+        if (isTurnBudgetExceeded(cumulativeUsage, input.ctx.model)) {
           outcome = 'aborted';
           errorCode = 'BUDGET_EXCEEDED';
           reply = 'I paused before finishing because this request reached the per-turn processing budget. Please ask a narrower follow-up question.';
@@ -483,18 +637,25 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
         ];
         messages.push({ role: 'model', parts: modelParts });
 
-        const resultParts: GeminiTurnPart[] = [];
+        type PreparedCall =
+          | { kind: 'immediate'; part: GeminiTurnPart }
+          | { kind: 'execute'; callId: string; toolName: AgentToolName; args: Record<string, unknown> };
+
+        const preparedCalls: PreparedCall[] = [];
         for (const call of stepResponse.calls) {
-          const toolName = call.name as keyof typeof TOOL_PROGRESS_LABELS;
+          const toolName = call.name as AgentToolName;
           const isKnownTool = Object.hasOwn(TOOL_PROGRESS_LABELS, toolName);
 
           if (!isKnownTool) {
-            resultParts.push({
-              type: 'function_result',
-              call_id: call.id,
-              name: call.name,
-              is_error: true,
-              result: { error: `Unknown tool "${call.name}". Choose an available tool or answer the Owner directly.` },
+            preparedCalls.push({
+              kind: 'immediate',
+              part: {
+                type: 'function_result',
+                call_id: call.id,
+                name: call.name,
+                is_error: true,
+                result: { error: `Unknown tool "${call.name}". Choose an available tool or answer the Owner directly.` },
+              },
             });
             continue;
           }
@@ -512,41 +673,108 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
               status: 'failed',
               durationMs: 0,
             });
-            resultParts.push({
-              type: 'function_result',
-              call_id: call.id,
-              name: call.name,
-              is_error: true,
-              result: {
-                error: 'CYCLE_DETECTED: You already called this exact tool with identical arguments. Synthesize the available facts or ask the Owner one clarifying question.',
+            preparedCalls.push({
+              kind: 'immediate',
+              part: {
+                type: 'function_result',
+                call_id: call.id,
+                name: call.name,
+                is_error: true,
+                result: {
+                  error: 'CYCLE_DETECTED: You already called this exact tool with identical arguments. Synthesize the available facts or ask the Owner one clarifying question.',
+                },
               },
             });
             continue;
           }
           lastFingerprint = fingerprint;
-
-          const toolStarted = Date.now();
-          const label = TOOL_PROGRESS_LABELS[toolName];
-          emitStep({ step, maxSteps: MAX_STEPS, toolName, label, status: 'running' });
-          toolsCalled.push(toolName);
-
-          const res = await executeAgentTool(toolName, call.arguments, toolCtx);
-          emitStep({
-            step,
-            maxSteps: MAX_STEPS,
+          preparedCalls.push({
+            kind: 'execute',
+            callId: call.id,
             toolName,
-            label,
-            status: res.ok ? 'completed' : 'failed',
-            durationMs: Date.now() - toolStarted,
+            args: call.arguments,
+          });
+        }
+
+        const executableCalls = preparedCalls.filter(
+          (c): c is Extract<PreparedCall, { kind: 'execute' }> => c.kind === 'execute',
+        );
+        const canRunParallel =
+          executableCalls.length > 1 &&
+          executableCalls.every(c => READ_ONLY_AGENT_TOOLS.has(c.toolName));
+
+        const resultParts: GeminiTurnPart[] = new Array(preparedCalls.length);
+
+        if (canRunParallel) {
+          markFirstTool();
+          const startedTimes = executableCalls.map(c => {
+            const label = TOOL_PROGRESS_LABELS[c.toolName];
+            emitStep({ step, maxSteps: MAX_STEPS, toolName: c.toolName, label, status: 'running' });
+            toolsCalled.push(c.toolName);
+            return Date.now();
           });
 
-          resultParts.push({
-            type: 'function_result',
-            call_id: call.id,
-            name: call.name,
-            is_error: !res.ok,
-            result: res.ok ? res.data : { error: res.error },
-          });
+          const parallelResults = await Promise.all(
+            executableCalls.map(c => executeAgentTool(c.toolName, c.args, toolCtx)),
+          );
+
+          let execIdx = 0;
+          for (let i = 0; i < preparedCalls.length; i++) {
+            const item = preparedCalls[i];
+            if (item.kind === 'immediate') {
+              resultParts[i] = item.part;
+              continue;
+            }
+            const res = parallelResults[execIdx];
+            const toolStarted = startedTimes[execIdx];
+            execIdx++;
+            emitStep({
+              step,
+              maxSteps: MAX_STEPS,
+              toolName: item.toolName,
+              label: TOOL_PROGRESS_LABELS[item.toolName],
+              status: res.ok ? 'completed' : 'failed',
+              durationMs: Date.now() - toolStarted,
+            });
+            resultParts[i] = {
+              type: 'function_result',
+              call_id: item.callId,
+              name: item.toolName,
+              is_error: !res.ok,
+              result: res.ok ? res.data : { error: res.error },
+            };
+          }
+        } else {
+          for (let i = 0; i < preparedCalls.length; i++) {
+            const item = preparedCalls[i];
+            if (item.kind === 'immediate') {
+              resultParts[i] = item.part;
+              continue;
+            }
+            markFirstTool();
+            const toolStarted = Date.now();
+            const label = TOOL_PROGRESS_LABELS[item.toolName];
+            emitStep({ step, maxSteps: MAX_STEPS, toolName: item.toolName, label, status: 'running' });
+            toolsCalled.push(item.toolName);
+
+            const res = await executeAgentTool(item.toolName, item.args, toolCtx);
+            emitStep({
+              step,
+              maxSteps: MAX_STEPS,
+              toolName: item.toolName,
+              label,
+              status: res.ok ? 'completed' : 'failed',
+              durationMs: Date.now() - toolStarted,
+            });
+
+            resultParts[i] = {
+              type: 'function_result',
+              call_id: item.callId,
+              name: item.toolName,
+              is_error: !res.ok,
+              result: res.ok ? res.data : { error: res.error },
+            };
+          }
         }
 
         messages.push({ role: 'user', parts: resultParts });
@@ -558,7 +786,11 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
       }
     }
   } catch (err) {
-    if (err instanceof GeminiRequestError) {
+    if (isAbortError(err, input.abortSignal)) {
+      outcome = 'aborted';
+      errorCode = 'ABORTED';
+      reply = partialReply.trim();
+    } else if (err instanceof GeminiRequestError) {
       errorCode = err.code.toUpperCase();
       outcome = err.code === 'timeout' ? 'timeout' : err.code === 'busy' ? 'rate_limited' : 'failed';
       await recordAgentRunTelemetry(input.ctx, {
@@ -567,23 +799,30 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
         toolsCalled,
         usage: cumulativeUsage,
         latencyMs: Date.now() - startedAt,
+        ttftMs,
+        firstToolMs,
+        speedMode: input.speedMode,
+        outcome,
+        errorCode,
+      });
+      throw err;
+    } else {
+      outcome = 'failed';
+      errorCode = 'UNEXPECTED_HARNESS_ERROR';
+      await recordAgentRunTelemetry(input.ctx, {
+        intent: mutableState.intent,
+        stepCount,
+        toolsCalled,
+        usage: cumulativeUsage,
+        latencyMs: Date.now() - startedAt,
+        ttftMs,
+        firstToolMs,
+        speedMode: input.speedMode,
         outcome,
         errorCode,
       });
       throw err;
     }
-    outcome = 'failed';
-    errorCode = 'UNEXPECTED_HARNESS_ERROR';
-    await recordAgentRunTelemetry(input.ctx, {
-      intent: mutableState.intent,
-      stepCount,
-      toolsCalled,
-      usage: cumulativeUsage,
-      latencyMs: Date.now() - startedAt,
-      outcome,
-      errorCode,
-    });
-    throw err;
   }
 
   const latencyMs = Date.now() - startedAt;
@@ -594,16 +833,21 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
     toolsCalled,
     usage: cumulativeUsage,
     latencyMs,
+    ttftMs,
+    firstToolMs,
+    speedMode: input.speedMode,
     outcome,
     errorCode,
   });
 
-  await maybeCompactConversationMemory(
-    input.ctx.db,
-    input.ctx.organizationId,
-    input.ctx.ownerId,
-    input.ctx.conversationId,
-  );
+  if (outcome !== 'aborted') {
+    void maybeCompactConversationMemory(
+      input.ctx.db,
+      input.ctx.organizationId,
+      input.ctx.ownerId,
+      input.ctx.conversationId,
+    ).catch(() => {});
+  }
 
   return {
     conversationId: input.ctx.conversationId,
@@ -612,10 +856,12 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
     intent: mutableState.intent,
     activeCanvas: mutableState.activeCanvas,
     steps,
+    ...(outcome === 'aborted' ? { aborted: true } : {}),
     ...(mutableState.createdStockJob ? { createdStockJob: mutableState.createdStockJob } : {}),
     ...(mutableState.draftPatch ? { draftPatch: mutableState.draftPatch } : {}),
     ...(mutableState.inventoryOperation ? { inventoryOperation: mutableState.inventoryOperation } : {}),
     ...(mutableState.analyticsData ? { analyticsData: mutableState.analyticsData } : {}),
+    ...(mutableState.marketPrices ? { marketPrices: mutableState.marketPrices } : {}),
     ...(mutableState.memoriesChanged ? { memoriesChanged: true } : {}),
     telemetry: {
       stepCount,
@@ -623,8 +869,12 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
       inputTokens: cumulativeUsage.inputTokens,
       outputTokens: cumulativeUsage.outputTokens,
       thoughtTokens: cumulativeUsage.thoughtTokens,
-      estimatedCostUsd: estimateGeminiCostUsd(cumulativeUsage),
+      estimatedCostUsd: estimateGeminiCostUsd(cumulativeUsage, input.ctx.model),
       latencyMs,
+      ...(ttftMs !== undefined ? { ttftMs } : {}),
+      ...(firstToolMs !== undefined ? { firstToolMs } : {}),
+      ...(input.speedMode ? { speedMode: input.speedMode } : {}),
+      model: input.ctx.model,
       outcome,
     },
   };

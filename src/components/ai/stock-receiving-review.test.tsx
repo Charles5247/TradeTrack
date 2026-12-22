@@ -12,16 +12,31 @@ const mock = vi.hoisted(() => ({
   load: vi.fn(), initialize: vi.fn(), save: vi.fn(), serverSave: vi.fn(), preview: vi.fn(), approve: vi.fn(), execute: vi.fn(), record: vi.fn(),
   stageLocation: vi.fn(), resolveLocation: vi.fn(), saveWarehouse: vi.fn(), queuedLocation: false,
   WarehouseCreateRejected: class extends Error {},
-  emptyProducts: false, warehouses: [] as Array<{ id: string; organization_id: string; name: string; is_main: boolean }>,
+  emptyProducts: false, extraProducts: [] as Array<{ id: string; organization_id: string; name: string; sku: string; barcode: string | null; stock_unit: string; cost_price: number }>, warehouses: [] as Array<{ id: string; organization_id: string; name: string; is_main: boolean }>,
   catalogFailed: false, user: { id: 'owner', role: 'business_owner', organization_id: 'org', status: 'active' } as TestUser,
   saved: null as StockReviewDraft | null,
 }));
-vi.mock('@/lib/ai/stock-review-draft', async importOriginal => ({
-  toServerRow: (await importOriginal<typeof import('@/lib/ai/stock-review-draft')>()).toServerRow,
-  loadStockReview: mock.load, initializeStockReviewRows: mock.initialize, saveStockReview: mock.save, saveServerStockReview: mock.serverSave,
-  previewStockSelection: mock.preview, approveStockSelection: mock.approve, submitStockReviewReceipt: mock.execute, recordStockExecution: mock.record,
-  stageFirstStockLocation: mock.stageLocation, resolveFirstStockLocation: mock.resolveLocation,
-}));
+vi.mock('@/lib/ai/stock-review-draft', async importOriginal => {
+  const actual = await importOriginal<typeof import('@/lib/ai/stock-review-draft')>();
+  return {
+    toServerRow: actual.toServerRow,
+    isStockReviewFullyDone: actual.isStockReviewFullyDone,
+    clearStockReview: vi.fn(async () => { mock.saved = null; }),
+    submitStockReviewBatch: vi.fn(async (scope: StockReviewScope, attempts: StockReviewAttempt[]) => {
+      const results: StockExecution[] = [];
+      for (const attempt of attempts) results.push(await mock.execute(scope, attempt));
+      return results;
+    }),
+    recordStockExecutionBatch: vi.fn(async (scope: StockReviewScope, draft: StockReviewDraft, results: StockExecution[]) => {
+      let current = draft;
+      for (const result of results) current = await mock.record(scope, current, result);
+      return current;
+    }),
+    loadStockReview: mock.load, initializeStockReviewRows: mock.initialize, saveStockReview: mock.save, saveServerStockReview: mock.serverSave,
+    previewStockSelection: mock.preview, approveStockSelection: mock.approve, submitStockReviewReceipt: mock.execute, recordStockExecution: mock.record,
+    stageFirstStockLocation: mock.stageLocation, resolveFirstStockLocation: mock.resolveLocation,
+  };
+});
 vi.mock('@/store', () => ({ useAuthStore: Object.assign((pick: (state: { user: TestUser }) => unknown) => pick({ user: mock.user }), { getState: () => ({ user: mock.user }) }) }));
 vi.mock('@/i18n/text', () => ({ useCopy: () => (value: string) => value, TranslatedText: ({ text }: { text: string }) => text }));
 vi.mock('@/lib/offline/db', () => ({ getDB: async () => ({ getAll: async () => [], getAllFromIndex: async () => mock.queuedLocation ? [{ status: 'pending' }] : [] }) }));
@@ -29,7 +44,7 @@ vi.mock('@/lib/warehouses/save-warehouse', () => ({ saveWarehouse: mock.saveWare
 vi.mock('@/lib/supabase/client', () => ({ createClient: () => ({ from: (table: string) => ({ select: () => ({ eq: () => ({ range: async () => ({
   error: mock.catalogFailed ? new Error('Catalog unavailable') : null,
   data: table === 'products' ? mock.emptyProducts ? [] : [{ id: 'product', organization_id: 'org', name: 'Rice', sku: 'RICE', barcode: null, stock_unit: 'bag', cost_price: 100 },
-    { id: 'beans', organization_id: 'org', name: 'Beans', sku: 'BEANS', barcode: null, stock_unit: 'bag', cost_price: 80 }]
+    { id: 'beans', organization_id: 'org', name: 'Beans', sku: 'BEANS', barcode: null, stock_unit: 'bag', cost_price: 80 }, ...mock.extraProducts]
     : mock.warehouses,
 }) }) }) }) }) }));
 import { StockReceivingReview } from './stock-receiving-review';
@@ -67,6 +82,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   mock.user = { id: 'owner', role: 'business_owner', organization_id: 'org', status: 'active' }; mock.catalogFailed = false; mock.saved = makeDraft();
   mock.emptyProducts = false;
+  mock.extraProducts = [];
   mock.queuedLocation = false;
   mock.warehouses = [{ id: 'warehouse', organization_id: 'org', name: 'Main', is_main: true }];
   mock.stageLocation.mockReset().mockImplementation(async (_scope: StockReviewScope, draft: StockReviewDraft, firstLocation: StockReviewDraft['firstLocation']) =>
@@ -578,4 +594,132 @@ it('uses ArrowLeft instead of X on the Back to overview button', async () => {
   expect(svg.getAttribute('class')).not.toContain('lucide-x');
   await act(async () => { backButton.click(); });
   expect(onBack).toHaveBeenCalledOnce();
+});
+
+it('keeps fuzzy catalog matches safe in new mode and lets the Owner 1-tap match existing', async () => {
+  mock.extraProducts = [
+    { id: 'stallion', organization_id: 'org', name: 'Royal Stallion Rice 50kg', sku: 'STALLION-50', barcode: null, stock_unit: 'bag', cost_price: 40000 },
+  ];
+  mock.saved = {
+    ...makeDraft(),
+    rows: null,
+    sourceRows: [{ name: 'Stallion rice 50kg', stock_unit: 'bag', opening_stock: '3', cost_price: '42000', selling_price: '48000' }],
+  };
+  const { host } = await mount();
+  expect(mock.saved?.rows?.[0].mode).toBe('new');
+  expect(includes(host)[0].disabled).toBe(true);
+  const matchBtn = Array.from(host.querySelectorAll('button')).find(b =>
+    b.textContent?.includes('Did you mean Royal Stallion Rice 50kg? — Match existing'),
+  );
+  expect(matchBtn).toBeDefined();
+  await act(async () => { matchBtn!.click(); });
+  expect(mock.saved?.rows?.[0]).toMatchObject({ mode: 'existing', productId: 'stallion' });
+  expect(includes(host)[0].disabled).toBe(false);
+});
+
+it('preserves extracted photo quantity and cost when unit is missing and flags Confirm unit until confirmed', async () => {
+  mock.saved = {
+    ...makeDraft(),
+    rows: null,
+    source: { kind: 'image', text: null, hash: 'photo-missing-unit', byte_length: 120, evidence_available: false },
+    sourceRows: [{ name: 'Rice', sku: 'RICE', opening_stock: '4', cost_price: '150' }],
+  };
+  const { host } = await mount();
+  expect(mock.saved?.rows?.[0]).toMatchObject({ productId: 'product', quantity: '4', unitCost: '150' });
+  expect(host.querySelector('[data-testid="confirm-unit-banner"]')?.textContent).toContain('Confirm unit');
+  expect(includes(host)[0].disabled).toBe(true);
+  const confirmUnitBtn = button(host, 'Confirm unit (bag)');
+  await act(async () => { confirmUnitBtn.click(); });
+  expect(includes(host)[0].disabled).toBe(false);
+  expect(mock.saved?.rows?.[0]).toMatchObject({ quantity: '4', unitCost: '150' });
+});
+
+it('applies local bulk markup, shows inline margin %, and sends zero buying cost to market price suggestions', async () => {
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    Response.json({
+      area: { state: 'Lagos' },
+      results: [
+        {
+          clientKey: 'job:0',
+          queryUsed: 'Golden Penny Spaghetti piece Lagos NGN',
+          status: 'suggested',
+          tierUsed: 'web_search',
+          suggestedPriceNgn: 1200,
+          rangeLowNgn: 1150,
+          rangeHighNgn: 1300,
+          offers: [
+            {
+              seller: 'Market Mart',
+              url: 'https://example.test/spaghetti',
+              observedPriceNgn: 1200,
+              packLabel: '1 piece',
+              location: 'Lagos',
+              observedDate: '2026-12-17',
+              matchQuality: 'exact',
+              sourceTier: 'web_search',
+            },
+          ],
+          storeAverageMarginPercent: 20,
+          note: '2 matching offers observed online.',
+          disclaimer: 'Online asking prices only — verify pack size and local market conditions before setting your price.',
+        },
+      ],
+    }),
+  );
+  mock.saved = {
+    ...makeDraft(),
+    rows: [
+      { ...baseRow(0), mode: 'new', productId: '', newName: 'Golden Penny Spaghetti', newSku: 'SPAG-1', stockUnit: 'piece', unitCost: '900', sellingPrice: '' },
+      { ...baseRow(1), mode: 'new', productId: '', newName: 'Indomie Carton', newSku: 'IND-1', stockUnit: 'carton', unitCost: '8000', sellingPrice: '' },
+    ],
+    sourceRows: [{ name: 'Golden Penny Spaghetti', opening_stock: '5', cost_price: '900' }, { name: 'Indomie Carton', opening_stock: '2', cost_price: '8000' }],
+  };
+  const { host } = await mount();
+  expect(host.textContent).toContain('Missing selling price 2');
+
+  const suggestBtn = button(host, 'Suggest missing selling prices');
+  await act(async () => { suggestBtn.click(); });
+  const marketCall = fetchSpy.mock.calls.find(([url]) => String(url) === '/api/ai/market-prices');
+  expect(marketCall).toBeDefined();
+  const sentBody = JSON.parse(String(marketCall![1]?.body));
+  expect(JSON.stringify(sentBody)).not.toContain('900');
+  expect(JSON.stringify(sentBody)).not.toContain('8000');
+  expect(sentBody.items[0]).not.toHaveProperty('unitCost');
+  expect(sentBody.items[0]).not.toHaveProperty('cost_price');
+
+  expect(host.querySelector('[data-testid="row-market-suggestion"]')?.textContent).toContain('1,200.00');
+  await act(async () => { button(host, 'Accept').click(); });
+  expect(mock.saved?.rows?.[0].sellingPrice).toBe('1200.00');
+  expect(host.querySelector('[data-testid="row-margin-preview"]')?.textContent).toContain('25.0%');
+
+  await act(async () => { button(host, '+20%').click(); });
+  expect(mock.saved?.rows?.[1].sellingPrice).toBe('9600.00');
+});
+
+it('auto-closes the saved review on 100% completion and exposes Receive another stock list', async () => {
+  const onAutoClosed = vi.fn();
+  const onStartNew = vi.fn();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  mounted.add({ host, root });
+  await act(async () => {
+    root.render(
+      <StockReceivingReview
+        job="job"
+        rows={sourceRows}
+        onReviewAutoClosed={onAutoClosed}
+        onStartNewStockIntake={onStartNew}
+      />,
+    );
+  });
+  await review(host);
+  await apply(host, 1);
+
+  expect(onAutoClosed).toHaveBeenCalledTimes(1);
+  expect(mock.saved).toBeNull();
+  expect(host.textContent).toContain('this review has been closed automatically');
+  const nextBtn = button(host, 'Receive another stock list');
+  await act(async () => { nextBtn.click(); });
+  expect(onStartNew).toHaveBeenCalledTimes(1);
 });

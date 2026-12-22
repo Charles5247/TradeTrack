@@ -1,9 +1,11 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { apiContext } from '@/lib/auth/api-context';
 import { assertExpectedAccount } from '@/lib/auth/expected-account';
 import { sameRequestOrigin } from '@/lib/auth/same-origin';
 import { AIApiError, toAIApiErrorResponse } from '@/lib/ai/api-error';
 import { hasAIEntitlement } from '@/lib/ai/entitlement';
 import { GeminiRequestError } from '@/lib/ai/gemini-error';
+import { estimateGeminiCostUsd } from '@/lib/ai/harness/telemetry';
 import { scrubStockIntakePii } from '@/lib/ai/pii-scrub';
 import { getAIProvider } from '@/lib/ai/provider';
 import {
@@ -16,8 +18,10 @@ import {
   validateAudioBytes,
   type AudioLanguageHint,
 } from '@/lib/ai/transcribe-contract';
+import type { GeminiTokenUsage } from '@/lib/ai/types';
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'private, no-store' } as const;
+const TRANSCRIBE_GEMINI_MODEL = 'gemini-3.5-transcribe';
 const MAX_TRANSCRIBE_RUNS_PER_HOUR = 30;
 const TRANSCRIBE_UNAVAILABLE_MESSAGE = 'Voice transcription is temporarily unavailable. Try again or type your message.';
 
@@ -29,6 +33,65 @@ function withNoStore(response: Response): Response {
     statusText: response.statusText,
     headers,
   });
+}
+
+function isMissingRpcError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return err.code === 'PGRST202' || /function .* does not exist|Could not find the function/i.test(err.message ?? '');
+}
+
+async function checkTranscribeQuota(
+  db: SupabaseClient,
+  organizationId: string,
+  ownerId: string,
+): Promise<void> {
+  const { data, error } = await db.rpc('check_ai_usage_quota', {
+    p_bucket: 'transcribe',
+    p_hourly_limit: MAX_TRANSCRIBE_RUNS_PER_HOUR,
+  });
+
+  if (error && !isMissingRpcError(error)) {
+    throw new AIApiError(503, 'AI_UNAVAILABLE', TRANSCRIBE_UNAVAILABLE_MESSAGE);
+  }
+
+  if (!error && data && typeof data === 'object' && 'allowed' in data) {
+    const quota = data as { allowed?: boolean; reason?: string | null };
+    if (quota.allowed === false) {
+      throw new AIApiError(
+        429,
+        'RATE_LIMITED',
+        quota.reason || 'Voice transcription limit reached (30 per hour). Please wait or type your message.',
+      );
+    }
+    return;
+  }
+
+  const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString();
+  const gtChain = db
+    .from('ai_agent_runs')
+    .select('id')
+    .eq('organization_id', organizationId)
+    .eq('user_id', ownerId)
+    .eq('intent', 'transcribe')
+    .gt('created_at', oneHourAgo);
+
+  const { data: recentRows, count, error: countError } =
+    typeof (gtChain as unknown as { limit?: unknown }).limit === 'function'
+      ? await gtChain.limit(MAX_TRANSCRIBE_RUNS_PER_HOUR)
+      : await gtChain;
+
+  if (countError) {
+    throw new AIApiError(503, 'AI_UNAVAILABLE', TRANSCRIBE_UNAVAILABLE_MESSAGE);
+  }
+
+  const used = recentRows?.length ?? count ?? 0;
+  if (used >= MAX_TRANSCRIBE_RUNS_PER_HOUR) {
+    throw new AIApiError(
+      429,
+      'RATE_LIMITED',
+      'Voice transcription limit reached (30 per hour). Please wait or type your message.',
+    );
+  }
 }
 
 async function extractAudioInput(request: Request): Promise<{
@@ -89,7 +152,7 @@ function resolveProviderModel(provider: ReturnType<typeof getAIProvider>): strin
     return withModel.model.trim().slice(0, 80);
   }
   if (provider.name === 'gemini') {
-    return (process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash').slice(0, 80);
+    return (process.env.GEMINI_TRANSCRIBE_MODEL?.trim() || TRANSCRIBE_GEMINI_MODEL).slice(0, 80);
   }
   return 'mock';
 }
@@ -118,25 +181,7 @@ export async function POST(request: Request): Promise<Response> {
 
     const audioInput = await extractAudioInput(request);
 
-    const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString();
-    const { count, error: countError } = await db
-      .from('ai_agent_runs')
-      .select('id', { count: 'exact', head: true })
-      .eq('organization_id', org)
-      .eq('user_id', profile.id)
-      .eq('intent', 'transcribe')
-      .gt('created_at', oneHourAgo);
-
-    if (countError) {
-      throw new AIApiError(503, 'AI_UNAVAILABLE', TRANSCRIBE_UNAVAILABLE_MESSAGE);
-    }
-    if ((count ?? 0) >= MAX_TRANSCRIBE_RUNS_PER_HOUR) {
-      throw new AIApiError(
-        429,
-        'RATE_LIMITED',
-        'Voice transcription limit reached (30 per hour). Please wait or type your message.',
-      );
-    }
+    await checkTranscribeQuota(db, org, profile.id);
 
     let provider: ReturnType<typeof getAIProvider>;
     try {
@@ -150,7 +195,8 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     const providerName: 'gemini' | 'mock' = provider.name === 'gemini' ? 'gemini' : 'mock';
-    const modelName = resolveProviderModel(provider);
+    let modelName = resolveProviderModel(provider);
+    let usage: GeminiTokenUsage = { inputTokens: 0, outputTokens: 0, thoughtTokens: 0 };
 
     let outcome: 'completed' | 'timeout' | 'failed' = 'failed';
     let errorCode: string | null = null;
@@ -161,6 +207,13 @@ export async function POST(request: Request): Promise<Response> {
         mimeType: audioInput.mimeType,
         languageHint: audioInput.languageHint,
       });
+
+      if (result.usage) {
+        usage = result.usage;
+      }
+      if (typeof result.model === 'string' && result.model.trim()) {
+        modelName = result.model.trim().slice(0, 80);
+      }
 
       const transcript = scrubStockIntakePii(result.transcript).trim();
       const durationMs = Math.max(0, Date.now() - startedAt);
@@ -184,6 +237,7 @@ export async function POST(request: Request): Promise<Response> {
       throw err;
     } finally {
       const latencyMs = Math.max(0, Date.now() - startedAt);
+      const estimatedCostUsd = estimateGeminiCostUsd(usage, modelName);
       try {
         await db.rpc('record_ai_agent_run', {
           p_conversation_id: null,
@@ -192,10 +246,10 @@ export async function POST(request: Request): Promise<Response> {
           p_intent: 'transcribe',
           p_step_count: 1,
           p_tools_called: [],
-          p_input_tokens: 0,
-          p_output_tokens: 0,
-          p_thought_tokens: 0,
-          p_estimated_cost_usd: 0,
+          p_input_tokens: Math.max(0, usage.inputTokens),
+          p_output_tokens: Math.max(0, usage.outputTokens),
+          p_thought_tokens: Math.max(0, usage.thoughtTokens),
+          p_estimated_cost_usd: estimatedCostUsd,
           p_latency_ms: latencyMs,
           p_outcome: outcome,
           p_error_code: errorCode,

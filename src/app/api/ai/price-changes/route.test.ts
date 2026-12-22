@@ -42,11 +42,12 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
-it('keeps the workflow disabled by default before consulting or writing to the database', async () => {
+it('keeps the workflow enabled by default and blocks writes only when AI_PRICE_WRITES_ENABLED is false', async () => {
   vi.stubEnv('AI_PRICE_WRITES_ENABLED', '');
+  expect((await POST(request(approve))).status).toBe(200);
+  vi.stubEnv('AI_PRICE_WRITES_ENABLED', 'false');
   expect((await POST(request(approve))).status).toBe(503);
-  expect(mock.context).not.toHaveBeenCalled();
-  expect(mock.service).not.toHaveBeenCalled();
+  expect(mock.service).toHaveBeenCalledTimes(1);
 });
 
 it('lets an active Owner recover a known operation after writes are switched off', async () => {

@@ -18,6 +18,7 @@ const unitAliases = new Map<string, string>(STOCK_UNITS.flatMap(unit => {
 for (const [name, unit] of [
   ['pc', 'piece'], ['pcs', 'piece'], ['kilogram', 'kg'], ['kilograms', 'kg'], ['gram', 'g'], ['grams', 'g'],
   ['litre', 'L'], ['litres', 'L'], ['liter', 'L'], ['liters', 'L'], ['millilitre', 'mL'], ['millilitres', 'mL'],
+  ['gallon', 'keg'], ['gallons', 'keg'], ['jerrycan', 'keg'], ['jerrycans', 'keg'], ['can', 'tin'], ['cans', 'tin'],
 ]) unitAliases.set(name, unit);
 
 interface TableRow { line: number; cells: string[] }

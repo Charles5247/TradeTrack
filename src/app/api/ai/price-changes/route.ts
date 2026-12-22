@@ -1,4 +1,4 @@
-import { hasAIEntitlement } from '@/lib/ai/entitlement';
+import { hasAIEntitlement, isValidUntilActive } from '@/lib/ai/entitlement';
 import { priceChangeRequestSchema, priceChangeResultSchema } from '@/lib/ai/price-change-contract';
 import { apiContext } from '@/lib/auth/api-context';
 import { assertExpectedAccount } from '@/lib/auth/expected-account';
@@ -53,7 +53,7 @@ export async function POST(request: Request) {
     const payload = priceChangeRequestSchema.safeParse(await request.json().catch(() => null));
     if (!payload.success) return failure('PRICE_INVALID');
     const action = payload.data;
-    if (action.action !== 'status' && process.env.AI_PRICE_WRITES_ENABLED !== 'true') return failure('PRICE_DISABLED');
+    if (action.action !== 'status' && process.env.AI_PRICE_WRITES_ENABLED === 'false') return failure('PRICE_DISABLED');
     const { db, org, profile } = await apiContext(['business_owner']);
     assertExpectedAccount(request, profile);
 
@@ -63,11 +63,12 @@ export async function POST(request: Request) {
     if (action.action !== 'status') {
       const { data, error } = await db.rpc('verify_business_subscription');
       if (error) return failure('PRICE_UNKNOWN');
-      if (!data || data.organization_id !== org || !hasAIEntitlement(data) ||
-        !data.valid_until || !(Date.parse(data.valid_until) > Date.parse(data.server_time))) {
+      const sub = data as (typeof data & { billing_cycle?: string | null }) | null;
+      if (!sub || sub.organization_id !== org || !hasAIEntitlement(sub) ||
+        !isValidUntilActive(sub.valid_until, sub.server_time, sub.billing_cycle)) {
         return failure('PRICE_FORBIDDEN');
       }
-      accessUntil = data.valid_until;
+      accessUntil = sub.valid_until ?? undefined;
     }
 
     const { data, error } = await platformDb().rpc('manage_ai_price_change', {
