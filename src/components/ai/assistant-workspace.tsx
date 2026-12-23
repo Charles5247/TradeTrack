@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
+import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'framer-motion';
 import {
   ArrowRight,
   Bell,
@@ -11,10 +12,14 @@ import {
   ClipboardList,
   History,
   LayoutPanelLeft,
+  Maximize2,
   MessageSquarePlus,
+  Minimize2,
   Package,
   ReceiptText,
   Upload,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { Drawer } from 'vaul';
@@ -31,8 +36,10 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import {
+  appendLiveHaulRows,
   clearStockReview,
   createStockReview,
+  isStockReviewFullyDone,
   loadStockReview,
   resumeLegacyStockReview,
   type StockReviewDraft,
@@ -40,10 +47,12 @@ import {
   type StockReviewScope,
 } from '@/lib/ai/stock-review-draft';
 import { readStockIntakeSpreadsheet } from '@/lib/imports/stock-intake-file';
+import type { ImportRow } from '@/lib/imports/preview';
 import type {
   AgentStepEvent,
   AgentTurnResult,
   CanvasViewState,
+  ChatStreamEvent,
   ConversationMessage,
   OpenStockDraftSummary,
   PendingDraftPatchBundle,
@@ -53,14 +62,21 @@ import type {
   InventoryUpdateRequestItem,
 } from '@/lib/ai/inventory-update-contract';
 import type { BusinessAnalyticsResponse } from '@/lib/ai/analytics-contract';
+import type { AISpeedMode } from '@/lib/ai/types';
 import { generateId } from '@/lib/utils/id';
 import { StockReceivingReview } from '@/components/ai/stock-receiving-review';
 import { InvoiceOrderReview } from '@/components/ai/invoice-order-review';
 import { AnalyticsCanvas } from '@/components/ai/analytics-canvas';
 import { InventoryUpdateReview } from '@/components/ai/inventory-update-review';
-import { ChatPane, type ChatAttachmentDraft, type ChatPaneMessage } from '@/components/ai/chat-pane';
+import { ChatPane } from '@/components/ai/chat-pane';
+import type {
+  ChatAttachmentDraft,
+  ChatPaneMessage,
+  SendChatMessageInput,
+} from '@/components/ai/chat-types';
 import { SessionHistoryDrawer } from '@/components/ai/session-history-drawer';
 import { MemoryInspectorDrawer } from '@/components/ai/memory-inspector-drawer';
+import { isSoundEnabled, setSoundEnabled } from '@/lib/ai/ui-sound';
 import styles from './assistant-workspace.module.css';
 
 export interface AssistantWorkspaceProps {
@@ -69,6 +85,12 @@ export interface AssistantWorkspaceProps {
 }
 
 const DELIVERY_CHANNELS = ['in_app', 'email', 'sms'] as const;
+const CHAT_RAIL_STORAGE_KEY = 'trackasuwa.ai.chatRailWidth';
+const CHAT_RAIL_DEFAULT = 400;
+const CHAT_RAIL_MIN = 320;
+const CHAT_RAIL_MAX = 540;
+const MAX_PDF_BYTES = 4 * 1024 * 1024;
+const SPLIT_SPRING = { type: 'spring' as const, stiffness: 320, damping: 32 };
 
 function parseHashRoute(hash: string): {
   canvas: CanvasViewState | null;
@@ -155,6 +177,46 @@ async function prepareStockImage(file: File): Promise<string> {
   }
 }
 
+async function prepareStockPdf(file: File): Promise<string> {
+  if (file.size <= 0 || file.size > MAX_PDF_BYTES) {
+    throw new Error('Choose a PDF invoice or stock list up to 4 MB.');
+  }
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  if (
+    bytes.length < 5 ||
+    bytes[0] !== 0x25 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x44 ||
+    bytes[3] !== 0x46 ||
+    bytes[4] !== 0x2d
+  ) {
+    throw new Error('Choose a valid PDF file.');
+  }
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return `data:application/pdf;base64,${btoa(binary)}`;
+}
+
+function clampChatRailWidth(value: number): number {
+  if (!Number.isFinite(value)) return CHAT_RAIL_DEFAULT;
+  return Math.min(CHAT_RAIL_MAX, Math.max(CHAT_RAIL_MIN, Math.round(value)));
+}
+
+function readStoredChatRailWidth(): number {
+  if (typeof window === 'undefined') return CHAT_RAIL_DEFAULT;
+  try {
+    const raw = window.sessionStorage.getItem(CHAT_RAIL_STORAGE_KEY);
+    if (!raw) return CHAT_RAIL_DEFAULT;
+    return clampChatRailWidth(Number(raw));
+  } catch {
+    return CHAT_RAIL_DEFAULT;
+  }
+}
+
 function toChatPaneMessage(msg: ConversationMessage): ChatPaneMessage {
   return {
     id: msg.id,
@@ -163,6 +225,10 @@ function toChatPaneMessage(msg: ConversationMessage): ChatPaneMessage {
     content: msg.content,
     createdAt: msg.createdAt,
     canvasTarget: msg.structuredPayload?.activeCanvas ?? null,
+    ...(msg.structuredPayload?.steps ? { steps: msg.structuredPayload.steps } : {}),
+    ...(msg.structuredPayload?.marketPrices
+      ? { marketPrices: msg.structuredPayload.marketPrices }
+      : {}),
   };
 }
 
@@ -220,12 +286,19 @@ export function AssistantWorkspace({
   const [mobileHashCanvasMode, setMobileHashCanvasMode] = useState(false);
 
   const [conversationId, setConversationId] = useState<string | null>(initialConversationId);
-  const [conversationTitle, setConversationTitle] = useState('Trackasuwa assistant');
+  const [conversationTitle, setConversationTitle] = useState('TracKasuwa assistant');
   const [messages, setMessages] = useState<ChatPaneMessage[]>([]);
   const [activeCanvas, setActiveCanvas] = useState<CanvasViewState>({ type: 'empty' });
   const [chatBusy, setChatBusy] = useState(false);
   const [liveSteps, setLiveSteps] = useState<AgentStepEvent[]>([]);
+  const [streamingText, setStreamingText] = useState('');
   const [chatError, setChatError] = useState('');
+  const [speedMode, setSpeedMode] = useState<AISpeedMode>('fast');
+  const [marketPriceLookup, setMarketPriceLookup] = useState(false);
+  const [soundEnabled, setSoundState] = useState<boolean>(() => isSoundEnabled());
+  const [chatRailWidth, setChatRailWidth] = useState<number>(() => readStoredChatRailWidth());
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const [canvasExpanded, setCanvasExpanded] = useState(false);
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
@@ -250,6 +323,7 @@ export function AssistantWorkspace({
   const [deliveryNotice, setDeliveryNotice] = useState('');
 
   const [proposal, setProposal] = useState<StockReviewDraft | null>(null);
+  const [proposalAutoClosed, setProposalAutoClosed] = useState(false);
   const [draftRows, setDraftRows] = useState<StockReviewRow[]>([]);
   const [draftLoading, setDraftLoading] = useState(true);
   const [draftError, setDraftError] = useState('');
@@ -262,9 +336,18 @@ export function AssistantWorkspace({
     file_name: string;
   } | null>(null);
   const [intakeImage, setIntakeImage] = useState<{ dataUrl: string; fileName: string } | null>(null);
+  const [intakePdf, setIntakePdf] = useState<ChatAttachmentDraft | null>(null);
   const [intakeBusy, setIntakeBusy] = useState(false);
   const [intakeNotice, setIntakeNotice] = useState('');
   const [pendingPatchBundle, setPendingPatchBundle] = useState<PendingDraftPatchBundle | null>(null);
+  const [pendingDraftCollision, setPendingDraftCollision] = useState<{
+    jobId: string;
+    rows: ImportRow[];
+    existingJobId: string;
+    existingRowCount: number;
+    canReplace: boolean;
+  } | null>(null);
+  const [collisionBusy, setCollisionBusy] = useState(false);
 
   const [operationsById, setOperationsById] = useState<Record<string, InventoryOperationRecord>>({});
   const [operationLoadError, setOperationLoadError] = useState('');
@@ -274,6 +357,21 @@ export function AssistantWorkspace({
   const mounted = useRef(true);
   const draftRequest = useRef(0);
   const chatRunning = useRef(false);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const splitRef = useRef<HTMLDivElement>(null);
+
+  const updateChatRailWidth = useCallback((next: number | ((prev: number) => number)) => {
+    setChatRailWidth(prev => {
+      const target = typeof next === 'function' ? next(prev) : next;
+      const clamped = clampChatRailWidth(target);
+      try {
+        window.sessionStorage.setItem(CHAT_RAIL_STORAGE_KEY, String(clamped));
+      } catch {
+        /* Ignore sessionStorage restrictions. */
+      }
+      return clamped;
+    });
+  }, []);
 
   const sameAccount = useCallback(() => {
     const current = useAuthStore.getState().user;
@@ -331,7 +429,7 @@ export function AssistantWorkspace({
           ? (data.messages as ConversationMessage[]).map(toChatPaneMessage)
           : [];
         setConversationId(conv.id);
-        setConversationTitle(conv.title || 'Trackasuwa assistant');
+        setConversationTitle(conv.title || 'TracKasuwa assistant');
         setMessages(loadedMessages);
         if (conv.activeCanvas && conv.activeCanvas.type !== 'empty') {
           setActiveCanvas(conv.activeCanvas as CanvasViewState);
@@ -492,7 +590,7 @@ export function AssistantWorkspace({
   ]);
 
   const applyTurnResult = useCallback(
-    async (turn: AgentTurnResult) => {
+    async (turn: AgentTurnResult, stagedJobIdInTurn: string | null = null) => {
       if (!sameAccount()) return;
       if (turn.conversationId && turn.conversationId !== conversationId) {
         setConversationId(turn.conversationId);
@@ -510,6 +608,9 @@ export function AssistantWorkspace({
         content: turn.reply,
         createdAt: new Date().toISOString(),
         canvasTarget: turn.activeCanvas,
+        ...(turn.steps?.length ? { steps: turn.steps } : {}),
+        ...(turn.marketPrices?.length ? { marketPrices: turn.marketPrices } : {}),
+        ...(turn.aborted ? { aborted: true } : {}),
       };
       setMessages(prev => [...prev, assistantMsg]);
 
@@ -528,25 +629,69 @@ export function AssistantWorkspace({
         }));
       }
 
+      let resolvedCanvas: CanvasViewState | undefined = turn.activeCanvas;
+
       if (turn.createdStockJob) {
-        const existing = await loadStockReview(scope);
-        if (!sameAccount()) return;
-        if (existing) {
-          setProposal(existing);
-          setDraftRows(existing.rows ?? []);
-          setIntakeNotice(
-            'An unfinished stock review is already saved on this device. Finish or close it before starting another delivery.',
-          );
+        if (stagedJobIdInTurn === turn.createdStockJob.jobId) {
+          resolvedCanvas = { type: 'stock_review', jobId: turn.createdStockJob.jobId };
         } else {
-          const created = await createStockReview(
-            scope,
-            turn.createdStockJob.jobId,
-            turn.createdStockJob.rows,
-          );
+          const existing = await loadStockReview(scope);
           if (!sameAccount()) return;
-          setProposal(created);
-          setDraftRows(created.rows ?? []);
-          setIntakeNotice('');
+          let activeExisting = existing;
+          if (activeExisting && activeExisting.job !== turn.createdStockJob.jobId && isStockReviewFullyDone(activeExisting)) {
+            try {
+              await clearStockReview(scope, activeExisting);
+              activeExisting = null;
+            } catch {
+              // Fall through to collision choice if server close fails transiently.
+            }
+          }
+          if (!activeExisting) {
+            const created = await createStockReview(
+              scope,
+              turn.createdStockJob.jobId,
+              turn.createdStockJob.rows,
+            );
+            if (!sameAccount()) return;
+            setProposal(created);
+            setProposalAutoClosed(false);
+            setDraftRows(created.rows ?? []);
+            setIntakeNotice('');
+            setPendingDraftCollision(null);
+            resolvedCanvas = { type: 'stock_review', jobId: created.job };
+          } else if (
+            turn.createdStockJob.append &&
+            !activeExisting.pendingApproval &&
+            !activeExisting.conflict &&
+            !activeExisting.rows?.some(r => r.state !== 'draft' && r.state !== 'saved')
+          ) {
+            const updated = await appendLiveHaulRows(scope, activeExisting, turn.createdStockJob.rows);
+            if (!sameAccount()) return;
+            setProposal(updated);
+            setProposalAutoClosed(false);
+            setDraftRows(updated.rows ?? []);
+            setIntakeNotice('');
+            setPendingDraftCollision(null);
+            resolvedCanvas = { type: 'stock_review', jobId: updated.job };
+          } else if (activeExisting.job === turn.createdStockJob.jobId && !turn.createdStockJob.append) {
+            setProposal(activeExisting);
+            setDraftRows(activeExisting.rows ?? []);
+            resolvedCanvas = { type: 'stock_review', jobId: activeExisting.job };
+          } else {
+            const canReplace =
+              !activeExisting.pendingApproval &&
+              !activeExisting.rows?.some(r => Boolean(r.attempt) && r.state !== 'saved');
+            setProposal(activeExisting);
+            setDraftRows(activeExisting.rows ?? []);
+            setPendingDraftCollision({
+              jobId: turn.createdStockJob.jobId,
+              rows: turn.createdStockJob.rows,
+              existingJobId: activeExisting.job,
+              existingRowCount: activeExisting.rows?.length ?? activeExisting.sourceRows.length,
+              canReplace,
+            });
+            resolvedCanvas = { type: 'stock_review', jobId: activeExisting.job };
+          }
         }
       }
 
@@ -554,24 +699,28 @@ export function AssistantWorkspace({
         setPendingPatchBundle(turn.draftPatch);
       }
 
-      if (turn.activeCanvas && turn.activeCanvas.type !== 'empty') {
-        setActiveCanvas(turn.activeCanvas);
+      if (resolvedCanvas && resolvedCanvas.type !== 'empty') {
+        setActiveCanvas(resolvedCanvas);
+        setCanvasExpanded(false);
       }
     },
     [conversationId, sameAccount, scope],
   );
 
+  const stopStreaming = useCallback(() => {
+    chatAbortRef.current?.abort();
+  }, []);
+
   const sendChatTurn = useCallback(
-    async (input: {
-      message: string;
-      inputMode: 'text' | 'voice' | 'file';
-      attachment?: ChatAttachmentDraft;
-    }): Promise<boolean> => {
+    async (input: SendChatMessageInput): Promise<boolean> => {
       if (chatRunning.current || !online || !navigator.onLine || !sameAccount()) return false;
       chatRunning.current = true;
+      const controller = new AbortController();
+      chatAbortRef.current = controller;
       setChatBusy(true);
       setChatError('');
       setLiveSteps([]);
+      setStreamingText('');
 
       const optimisticId = `local-${generateId()}`;
       setMessages(prev => [
@@ -585,10 +734,105 @@ export function AssistantWorkspace({
         },
       ]);
 
+      let streamedSoFar = '';
+      let stagedJobIdInTurn: string | null = null;
+
+      const handleStreamEvent = async (event: ChatStreamEvent): Promise<AgentTurnResult | 'aborted' | null> => {
+        if (!sameAccount()) return null;
+        if (event.type === 'step') {
+          setLiveSteps(prev => {
+            const others = prev.filter(item => item.step !== event.step.step);
+            return [...others, event.step].sort((a, b) => a.step - b.step);
+          });
+          return null;
+        }
+        if (event.type === 'delta') {
+          streamedSoFar += event.text;
+          setStreamingText(streamedSoFar);
+          return null;
+        }
+        if (event.type === 'staging_rows') {
+          let existing = await loadStockReview(scope);
+          if (!sameAccount()) return null;
+          if (existing && event.jobId && existing.job !== event.jobId && isStockReviewFullyDone(existing)) {
+            try {
+              await clearStockReview(scope, existing);
+              existing = null;
+            } catch {
+              // Keep existing if close fails transiently
+            }
+          }
+          if (
+            existing &&
+            (event.mode === 'append' || input.liveHaulSegment) &&
+            (!event.jobId || existing.job === event.jobId) &&
+            !existing.pendingApproval &&
+            !existing.conflict &&
+            !existing.rows?.some(r => r.state !== 'draft' && r.state !== 'saved')
+          ) {
+            const updated = await appendLiveHaulRows(scope, existing, event.rows);
+            if (!sameAccount()) return null;
+            stagedJobIdInTurn = updated.job;
+            setProposal(updated);
+            setProposalAutoClosed(false);
+            setDraftRows(updated.rows ?? []);
+            setActiveCanvas({ type: 'stock_review', jobId: updated.job });
+            setCanvasExpanded(false);
+          } else if (!existing && event.jobId) {
+            const created = await createStockReview(scope, event.jobId, event.rows);
+            if (!sameAccount()) return null;
+            stagedJobIdInTurn = created.job;
+            setProposal(created);
+            setProposalAutoClosed(false);
+            setDraftRows(created.rows ?? []);
+            setActiveCanvas({ type: 'stock_review', jobId: created.job });
+            setCanvasExpanded(false);
+          } else if (existing && event.jobId && existing.job === event.jobId) {
+            stagedJobIdInTurn = existing.job;
+            setProposal(existing);
+            setProposalAutoClosed(false);
+            setDraftRows(existing.rows ?? []);
+            setIntakeNotice('');
+            setPendingDraftCollision(null);
+            setActiveCanvas({ type: 'stock_review', jobId: existing.job });
+            setCanvasExpanded(false);
+          }
+          return null;
+        }
+        if (event.type === 'final') {
+          return event.data;
+        }
+        if (event.type === 'aborted') {
+          if (event.conversationId && event.conversationId !== conversationId) {
+            setConversationId(event.conversationId);
+          }
+          const content = event.partialReply || streamedSoFar;
+          if (content) {
+            setMessages(prev => [
+              ...prev,
+              {
+                id: generateId(),
+                role: 'assistant',
+                inputMode: 'text',
+                content,
+                createdAt: new Date().toISOString(),
+                aborted: true,
+              },
+            ]);
+          }
+          return 'aborted';
+        }
+        if (event.type === 'error') {
+          throw new Error(event.error || 'Assistant request failed.');
+        }
+        return null;
+      };
+
       try {
         const openStockDraftSummary = buildOpenStockDraftSummary(proposal, draftRows);
         const response = await fetch('/api/ai/chat', {
           method: 'POST',
+          signal: controller.signal,
           headers: {
             Accept: 'application/x-ndjson, application/json',
             'Content-Type': 'application/json',
@@ -600,6 +844,9 @@ export function AssistantWorkspace({
             message: input.message,
             inputMode: input.inputMode,
             activeCanvas,
+            speedMode: input.speedMode ?? speedMode,
+            marketPriceLookup: input.marketPriceLookup ?? marketPriceLookup,
+            ...(input.liveHaulSegment ? { liveHaulSegment: true } : {}),
             ...(openStockDraftSummary ? { openStockDraftSummary } : {}),
             pageContext: { route: '/assistant' },
             ...(input.attachment ? { attachment: input.attachment } : {}),
@@ -612,6 +859,7 @@ export function AssistantWorkspace({
           const decoder = new TextDecoder();
           let buffer = '';
           let finalTurn: AgentTurnResult | null = null;
+          let wasAborted = false;
 
           while (true) {
             const { value, done } = await reader.read();
@@ -622,32 +870,21 @@ export function AssistantWorkspace({
             for (const rawLine of lines) {
               const line = rawLine.trim();
               if (!line) continue;
-              const event = JSON.parse(line) as
-                | { type: 'step'; step: AgentStepEvent }
-                | { type: 'final'; data: AgentTurnResult }
-                | { type: 'error'; error?: string };
-              if (!sameAccount()) return false;
-              if (event.type === 'step') {
-                setLiveSteps(prev => {
-                  const others = prev.filter(item => item.step !== event.step.step);
-                  return [...others, event.step].sort((a, b) => a.step - b.step);
-                });
-              } else if (event.type === 'final') {
-                finalTurn = event.data;
-              } else if (event.type === 'error') {
-                throw new Error(event.error || 'Assistant request failed.');
-              }
+              const event = JSON.parse(line) as ChatStreamEvent;
+              const outcome = await handleStreamEvent(event);
+              if (outcome === 'aborted') wasAborted = true;
+              else if (outcome) finalTurn = outcome;
             }
           }
           if (buffer.trim()) {
-            const event = JSON.parse(buffer.trim()) as
-              | { type: 'final'; data: AgentTurnResult }
-              | { type: 'error'; error?: string };
-            if (event.type === 'final') finalTurn = event.data;
-            else if (event.type === 'error') throw new Error(event.error || 'Assistant request failed.');
+            const event = JSON.parse(buffer.trim()) as ChatStreamEvent;
+            const outcome = await handleStreamEvent(event);
+            if (outcome === 'aborted') wasAborted = true;
+            else if (outcome) finalTurn = outcome;
           }
+          if (wasAborted) return true;
           if (!finalTurn) throw new Error('Assistant finished without a response.');
-          await applyTurnResult(finalTurn);
+          await applyTurnResult(finalTurn, stagedJobIdInTurn);
           return true;
         }
 
@@ -656,18 +893,36 @@ export function AssistantWorkspace({
         if (!response.ok) {
           throw new Error(data.error || 'Assistant request failed.');
         }
-        await applyTurnResult(data as AgentTurnResult);
+        await applyTurnResult(data as AgentTurnResult, stagedJobIdInTurn);
         return true;
       } catch (cause) {
+        if (controller.signal.aborted || (cause instanceof DOMException && cause.name === 'AbortError')) {
+          if (sameAccount() && streamedSoFar) {
+            setMessages(prev => [
+              ...prev,
+              {
+                id: generateId(),
+                role: 'assistant',
+                inputMode: 'text',
+                content: streamedSoFar,
+                createdAt: new Date().toISOString(),
+                aborted: true,
+              },
+            ]);
+          }
+          return true;
+        }
         if (sameAccount()) {
           setChatError(cause instanceof Error ? cause.message : 'Assistant request failed.');
         }
         return false;
       } finally {
+        chatAbortRef.current = null;
         chatRunning.current = false;
         if (sameAccount()) {
           setChatBusy(false);
           setLiveSteps([]);
+          setStreamingText('');
         }
       }
     },
@@ -676,23 +931,59 @@ export function AssistantWorkspace({
       applyTurnResult,
       conversationId,
       draftRows,
+      marketPriceLookup,
       online,
       proposal,
       sameAccount,
-      scope.organizationId,
-      scope.ownerId,
+      scope,
+      speedMode,
     ],
   );
 
   const openCanvas = useCallback(
     (next: CanvasViewState) => {
       setActiveCanvas(next);
-      if (!isDesktop && next.type !== 'empty') {
+      if (next.type === 'empty') {
+        setCanvasExpanded(false);
+      } else if (!isDesktop) {
         setMobileDrawerOpen(true);
       }
     },
     [isDesktop],
   );
+
+  const handleReplaceOldDraft = useCallback(async () => {
+    if (!pendingDraftCollision || collisionBusy || !online || !sameAccount()) return;
+    setCollisionBusy(true);
+    setIntakeNotice('');
+    try {
+      const existing = await loadStockReview(scope);
+      if (!sameAccount()) return;
+      if (existing) {
+        await clearStockReview(scope, existing);
+      }
+      if (!sameAccount()) return;
+      const created = await createStockReview(
+        scope,
+        pendingDraftCollision.jobId,
+        pendingDraftCollision.rows,
+      );
+      if (!sameAccount()) return;
+      setProposal(created);
+      setDraftRows(created.rows ?? []);
+      setPendingPatchBundle(null);
+      setPendingDraftCollision(null);
+      setActiveCanvas({ type: 'stock_review', jobId: created.job });
+    } catch (cause) {
+      if (sameAccount()) {
+        setIntakeNotice(
+          cause instanceof Error ? cause.message : 'Could not replace the existing stock draft.',
+        );
+      }
+    } finally {
+      if (sameAccount()) setCollisionBusy(false);
+    }
+  }, [collisionBusy, online, pendingDraftCollision, sameAccount, scope]);
 
   const closeStockReview = async () => {
     if (!navigator.onLine) {
@@ -717,6 +1008,7 @@ export function AssistantWorkspace({
           /* Scoped IndexedDB remains authoritative. */
         }
         setProposal(null);
+        setProposalAutoClosed(false);
         setDraftRows([]);
         setPendingPatchBundle(null);
         setIntakeNotice('Review closed. Completed stock receipts are unchanged.');
@@ -731,20 +1023,33 @@ export function AssistantWorkspace({
   };
 
   const prepareStockFromIntake = async () => {
-    if (intakeBusy || !online || !navigator.onLine || !sameAccount() || proposal || draftLoading || draftError) {
+    if (intakeBusy || !online || !navigator.onLine || !sameAccount() || (proposal && !proposalAutoClosed) || draftLoading || draftError) {
       return;
     }
-    if (!intakeSource && !intakeImage && !intakeText.trim()) return;
+    if (!intakePdf && !intakeSource && !intakeImage && !intakeText.trim()) return;
+    if (intakePdf) {
+      const sent = await sendChatTurn({
+        message: `Extract stock items from ${intakePdf.fileName}`,
+        inputMode: 'file',
+        attachment: intakePdf,
+      });
+      if (sent && sameAccount()) {
+        setIntakePdf(null);
+      }
+      return;
+    }
     setIntakeBusy(true);
     setIntakeNotice('');
     try {
-      const existing = await loadStockReview(scope);
+      let existing = await loadStockReview(scope);
       if (!sameAccount()) return;
-      if (existing) {
-        setProposal(existing);
-        setDraftRows(existing.rows ?? []);
-        setIntakeNotice('An unfinished stock review is already open on this device.');
-        return;
+      if (existing && isStockReviewFullyDone(existing)) {
+        try {
+          await clearStockReview(scope, existing);
+          existing = null;
+        } catch {
+          // Fall through to collision handling if server close fails transiently.
+        }
       }
       const body = intakeImage
         ? { action: 'inventory_image', image: intakeImage.dataUrl }
@@ -765,13 +1070,31 @@ export function AssistantWorkspace({
       if (!response.ok || !result.job || !Array.isArray(result.rows)) {
         throw new Error(result.error || 'Could not prepare stock draft.');
       }
+      if (existing) {
+        const canReplace =
+          !existing.pendingApproval &&
+          !existing.rows?.some(r => Boolean(r.attempt) && r.state !== 'saved');
+        setProposal(existing);
+        setProposalAutoClosed(false);
+        setDraftRows(existing.rows ?? []);
+        setPendingDraftCollision({
+          jobId: result.job,
+          rows: result.rows,
+          existingJobId: existing.job,
+          existingRowCount: existing.rows?.length ?? existing.sourceRows.length,
+          canReplace,
+        });
+        return;
+      }
       const saved = await createStockReview(scope, result.job, result.rows);
       if (!sameAccount()) return;
       setProposal(saved);
+      setProposalAutoClosed(false);
       setDraftRows(saved.rows ?? []);
       setIntakeText('');
       setIntakeSource(null);
       setIntakeImage(null);
+      setIntakePdf(null);
     } catch (cause) {
       if (sameAccount()) {
         setIntakeNotice(cause instanceof Error ? cause.message : 'Could not prepare stock draft.');
@@ -864,7 +1187,7 @@ export function AssistantWorkspace({
               .join(', ');
             setMobileDrawerOpen(false);
             void sendChatTurn({
-              message: `Prepare a stock receiving draft to restock these low-stock items: ${summaryList}`,
+              message: `Create a restock checklist (check warehouse transfers first, then purchase order quantities — do not mark as received stock yet) for these low-stock items: ${summaryList}`,
               inputMode: 'text',
             });
           }}
@@ -945,6 +1268,50 @@ export function AssistantWorkspace({
       if (proposal) {
         return (
           <div id="inventory" className="space-y-4">
+            {pendingDraftCollision && (
+              <div
+                role="alert"
+                data-testid="draft-collision-banner"
+                className="space-y-3 rounded-xl border border-[color-mix(in_oklch,var(--c-warn)_45%,var(--c-border))] bg-[color-mix(in_oklch,var(--c-warn)_11%,var(--c-surface))] p-4 text-sm text-[var(--c-text)]"
+              >
+                <div>
+                  <strong className="block font-semibold text-[var(--c-warn-ink)]">
+                    {copy('Another stock draft is ready')}
+                  </strong>
+                  <p className="mt-1 text-xs text-[var(--c-textMuted)]">
+                    {copy(
+                      `A new stock draft (${pendingDraftCollision.rows.length} items) arrived while an unfinished draft (${pendingDraftCollision.existingRowCount} items) is still saved on this device.`,
+                    )}
+                  </p>
+                  {!pendingDraftCollision.canReplace && (
+                    <p className="mt-1 text-xs text-[var(--c-danger-ink)]">
+                      {copy('Finish or check pending receipts before replacing the existing draft.')}
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={!online || collisionBusy || !pendingDraftCollision.canReplace}
+                    onClick={() => void handleReplaceOldDraft()}
+                    className="min-h-11"
+                  >
+                    {copy(collisionBusy ? 'Replacing draft...' : 'Replace old draft')}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={collisionBusy}
+                    onClick={() => setPendingDraftCollision(null)}
+                    className="min-h-11"
+                  >
+                    {copy('Keep existing draft')}
+                  </Button>
+                </div>
+              </div>
+            )}
             {intakeNotice && (
               <p role="status" className="rounded-lg border border-border bg-card px-3.5 py-2.5 text-sm text-foreground">
                 {intakeNotice}
@@ -958,28 +1325,57 @@ export function AssistantWorkspace({
               visible
               localPrices={status?.capabilities?.localPrices}
               priceWrites={status?.capabilities?.priceWrites}
-              onBackToOverview={() => setActiveCanvas({ type: 'empty' })}
+              onBackToOverview={() => {
+                if (proposalAutoClosed) {
+                  setProposal(null);
+                  setProposalAutoClosed(false);
+                  setDraftRows([]);
+                }
+                setActiveCanvas({ type: 'empty' });
+              }}
               pendingPatchBundle={pendingPatchBundle}
               onPatchApplied={() => setPendingPatchBundle(null)}
               onDraftRowsChange={setDraftRows}
+              onReviewAutoClosed={() => {
+                setProposalAutoClosed(true);
+                setPendingPatchBundle(null);
+                setPendingDraftCollision(null);
+                try {
+                  if (window.localStorage.getItem('trackasuwa.ai.stockJob') === proposal.job) {
+                    window.localStorage.removeItem('trackasuwa.ai.stockJob');
+                  }
+                } catch {
+                  /* ignore */
+                }
+              }}
+              onStartNewStockIntake={() => {
+                setProposal(null);
+                setProposalAutoClosed(false);
+                setDraftRows([]);
+                setPendingPatchBundle(null);
+                setPendingDraftCollision(null);
+                setIntakeNotice('');
+              }}
             />
-            <details className="mx-auto max-w-[850px] rounded-lg border border-border bg-card px-4 py-2 text-sm text-muted-foreground">
-              <summary className="min-h-11 cursor-pointer py-2.5 font-medium text-foreground">
-                {copy('Manage this review')}
-              </summary>
-              <p className="mb-3">
-                {copy('Closing a review discards unapplied rows. Check pending receipts first.')}
-              </p>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={!online || closeBusy || receiptBusy}
-                onClick={() => void closeStockReview()}
-                className="mb-2 min-h-11"
-              >
-                {copy('Close this review')}
-              </Button>
-            </details>
+            {!proposalAutoClosed && (
+              <details className="mx-auto max-w-[850px] rounded-lg border border-border bg-card px-4 py-2 text-sm text-muted-foreground">
+                <summary className="min-h-11 cursor-pointer py-2.5 font-medium text-foreground">
+                  {copy('Manage this review')}
+                </summary>
+                <p className="mb-3">
+                  {copy('Need to start over with a different list? Closing removes unapplied draft rows while keeping any receipts already saved.')}
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={!online || closeBusy || receiptBusy}
+                  onClick={() => void closeStockReview()}
+                  className="mb-2 min-h-11"
+                >
+                  {copy('Close this review')}
+                </Button>
+              </details>
+            )}
           </div>
         );
       }
@@ -1000,11 +1396,11 @@ export function AssistantWorkspace({
             className="min-w-0 space-y-4"
           >
             <legend className="sr-only">{copy('Stock source')}</legend>
-            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start justify-between gap-3">
               <div>
                 <h2>{copy('Add your invoice or stock list')}</h2>
                 <p className="mt-1">
-                  {copy('Upload a spreadsheet or photo, or paste item lines to prepare a reviewable stock draft.')}
+                  {copy('Upload a CSV, Excel, PDF (up to 4 MB), or photo, or paste item lines to prepare a reviewable stock draft.')}
                 </p>
               </div>
               <Button
@@ -1023,20 +1419,23 @@ export function AssistantWorkspace({
             </div>
 
             {intakeNotice && (
-              <p role="status" className="text-sm text-[var(--c-danger-ink)]">
+              <div
+                role="alert"
+                className="rounded-xl border border-[color-mix(in_oklch,var(--c-danger)_38%,var(--c-border))] bg-[color-mix(in_oklch,var(--c-danger)_10%,var(--c-surface))] px-3.5 py-2.5 text-sm font-medium text-[var(--c-danger-ink)]"
+              >
                 {intakeNotice}
-              </p>
+              </div>
             )}
 
             <label className="flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-[var(--c-surfaceAlt)] px-4 py-4 text-sm font-medium hover:bg-[color-mix(in_oklch,var(--c-primary)_8%,var(--c-surface))]">
               <Upload className="size-4 text-[var(--c-primary)]" aria-hidden="true" />
               <span>
-                {intakeImage?.fileName ?? intakeSource?.file_name ?? copy('Choose CSV, Excel, or stock photo')}
+                {intakePdf?.fileName ?? intakeImage?.fileName ?? intakeSource?.file_name ?? copy('Choose CSV, Excel, PDF, or stock photo')}
               </span>
               <input
                 type="file"
                 aria-label={copy('Stock source file')}
-                accept=".csv,.xlsx,image/jpeg,image/png,image/webp"
+                accept=".csv,.xlsx,.pdf,application/pdf,image/jpeg,image/png,image/webp"
                 className="sr-only"
                 onChange={event => {
                   const file = event.target.files?.[0];
@@ -1045,15 +1444,22 @@ export function AssistantWorkspace({
                   void (async () => {
                     try {
                       setIntakeNotice('');
-                      if (file.type.startsWith('image/')) {
+                      if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
+                        const pdfDataUrl = await prepareStockPdf(file);
+                        setIntakePdf({ kind: 'pdf', pdfDataUrl, fileName: file.name });
+                        setIntakeImage(null);
+                        setIntakeSource(null);
+                      } else if (file.type.startsWith('image/')) {
                         const dataUrl = await prepareStockImage(file);
                         setIntakeImage({ dataUrl, fileName: file.name });
                         setIntakeSource(null);
+                        setIntakePdf(null);
                       } else {
                         const sheet = await readStockIntakeSpreadsheet(file);
                         setIntakeSource(sheet);
                         setIntakeText(sheet.text);
                         setIntakeImage(null);
+                        setIntakePdf(null);
                       }
                     } catch (cause) {
                       setIntakeNotice(
@@ -1076,6 +1482,7 @@ export function AssistantWorkspace({
                   setIntakeText(event.target.value);
                   setIntakeSource(null);
                   setIntakeImage(null);
+                  setIntakePdf(null);
                 }}
                 className="text-base md:text-sm"
               />
@@ -1087,11 +1494,11 @@ export function AssistantWorkspace({
               </Link>
               <Button
                 type="button"
-                disabled={!intakeImage && !intakeSource && !intakeText.trim()}
+                disabled={!intakePdf && !intakeImage && !intakeSource && !intakeText.trim()}
                 onClick={() => void prepareStockFromIntake()}
                 className="min-h-11"
               >
-                <span>{copy(intakeBusy ? 'Preparing draft...' : 'Prepare stock draft')}</span>
+                <span>{copy(intakeBusy || (chatBusy && Boolean(intakePdf)) ? 'Preparing draft...' : 'Prepare stock draft')}</span>
                 <ArrowRight className="size-4" aria-hidden="true" />
               </Button>
             </div>
@@ -1200,77 +1607,151 @@ export function AssistantWorkspace({
   };
 
   const activeCanvasTitle = canvasLabel(activeCanvas);
+  const isCentered = isDesktop && activeCanvas.type === 'empty';
+  const showDesktopCanvas = isDesktop && activeCanvas.type !== 'empty';
 
   return (
-    <div className={styles.shell}>
-      <header className={styles.topbar}>
-        <div className={styles.topbarBrand}>
-          <h1 className={styles.topbarTitle}>{copy(conversationTitle)}</h1>
-          <span className={styles.contextPill}>
-            <span className={styles.statusDot} data-offline={!online} aria-hidden="true" />
-            <span>{copy(online ? 'Online' : 'Offline')}</span>
-          </span>
-          {activeCanvas.type !== 'empty' && (
-            <span className={styles.contextPill}>{copy(activeCanvasTitle)}</span>
-          )}
-        </div>
+    <MotionConfig reducedMotion="user">
+      <div className={styles.shell}>
+        <header className={styles.topbar}>
+          <div className={styles.topbarBrand}>
+            <h1 className={styles.topbarTitle}>{copy(conversationTitle)}</h1>
+            <span className={styles.contextPill}>
+              <span className={styles.statusDot} data-offline={!online} aria-hidden="true" />
+              <span>{copy(online ? 'Online' : 'Offline')}</span>
+            </span>
+            {activeCanvas.type !== 'empty' && (
+              <span className={styles.contextPill}>{copy(activeCanvasTitle)}</span>
+            )}
+          </div>
 
-        <div className={styles.topbarControls}>
-          <button
-            type="button"
-            onClick={() => {
-              setConversationId(null);
-              setConversationTitle('Trackasuwa assistant');
-              setMessages([]);
-              setChatError('');
-              setActiveCanvas({ type: 'empty' });
-              if (typeof window !== 'undefined') {
-                const url = new URL(window.location.href);
-                url.searchParams.delete('conversationId');
-                window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+          <div className={styles.topbarControls}>
+            <button
+              type="button"
+              aria-pressed={activeCanvas.type === 'analytics'}
+              onClick={() =>
+                openCanvas({
+                  type: 'analytics',
+                  preset: '30d',
+                  warehouseId: 'all',
+                  activeTab: 'top',
+                })
               }
-            }}
-            aria-label={copy('New chat')}
-            className={styles.iconBtn}
-          >
-            <MessageSquarePlus className="size-4" aria-hidden="true" />
-            <span className="hidden sm:inline">{copy('New chat')}</span>
-          </button>
+              aria-label={copy('Open analytics')}
+              className={styles.iconBtn}
+            >
+              <ChartNoAxesColumnIncreasing className="size-4" aria-hidden="true" />
+              <span className="hidden lg:inline">{copy('Analytics')}</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setHistoryOpen(true)}
-            aria-label={copy('Conversation history')}
-            className={styles.iconBtn}
-          >
-            <History className="size-4" aria-hidden="true" />
-            <span className="hidden sm:inline">{copy('History')}</span>
-          </button>
+            <button
+              type="button"
+              aria-pressed={activeCanvas.type === 'stock_review'}
+              onClick={() =>
+                openCanvas({ type: 'stock_review', jobId: proposal?.job ?? 'active' })
+              }
+              aria-label={copy(proposal ? 'Resume stock review' : 'Receive stock')}
+              className={styles.iconBtn}
+            >
+              <ReceiptText className="size-4" aria-hidden="true" />
+              <span className="hidden lg:inline">
+                {copy(proposal ? 'Resume stock review' : 'Stock review')}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setMemoryOpen(true)}
-            aria-label={copy('Saved shop memory')}
-            className={styles.iconBtn}
-          >
-            <BookMarked className="size-4" aria-hidden="true" />
-            <span className="hidden sm:inline">{copy('Memory')}</span>
-          </button>
+            <button
+              type="button"
+              aria-pressed={activeCanvas.type === 'invoice_compare'}
+              onClick={() => openCanvas({ type: 'invoice_compare' })}
+              aria-label={copy('Invoice check')}
+              className={styles.iconBtn}
+            >
+              <ClipboardList className="size-4" aria-hidden="true" />
+              <span className="hidden xl:inline">{copy('Invoice check')}</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setDeliveryOpen(true)}
-            aria-label={copy('Delivery settings')}
-            className={styles.iconBtn}
-          >
-            <Bell className="size-4" aria-hidden="true" />
-            <span className="hidden md:inline">{copy('Delivery')}</span>
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              onClick={() => {
+                setConversationId(null);
+                setConversationTitle('TracKasuwa assistant');
+                setMessages([]);
+                setChatError('');
+                setCanvasExpanded(false);
+                setActiveCanvas({ type: 'empty' });
+                if (typeof window !== 'undefined') {
+                  const url = new URL(window.location.href);
+                  url.searchParams.delete('conversationId');
+                  window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+                }
+              }}
+              aria-label={copy('New chat')}
+              title={copy('New chat')}
+              className={styles.iconBtn}
+            >
+              <MessageSquarePlus className="size-4" aria-hidden="true" />
+              <span className="hidden 2xl:inline">{copy('New chat')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(true)}
+              aria-label={copy('Conversation history')}
+              title={copy('History')}
+              className={styles.iconBtn}
+            >
+              <History className="size-4" aria-hidden="true" />
+              <span className="hidden 2xl:inline">{copy('History')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMemoryOpen(true)}
+              aria-label={copy('Saved shop memory')}
+              title={copy('Memory')}
+              className={styles.iconBtn}
+            >
+              <BookMarked className="size-4" aria-hidden="true" />
+              <span className="hidden 2xl:inline">{copy('Memory')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDeliveryOpen(true)}
+              aria-label={copy('Delivery settings')}
+              title={copy('Delivery')}
+              className={styles.iconBtn}
+            >
+              <Bell className="size-4" aria-hidden="true" />
+              <span className="hidden 2xl:inline">{copy('Delivery')}</span>
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={soundEnabled}
+              onClick={() => {
+                const next = !soundEnabled;
+                setSoundEnabled(next);
+                setSoundState(next);
+              }}
+              aria-label={copy(soundEnabled ? 'Mute sound cues' : 'Enable sound cues')}
+              title={copy(soundEnabled ? 'Sound cues on' : 'Sound cues off')}
+              className={styles.iconBtn}
+            >
+              {soundEnabled ? (
+                <Volume2 className="size-4" aria-hidden="true" />
+              ) : (
+                <VolumeX className="size-4" aria-hidden="true" />
+              )}
+              <span className="hidden 2xl:inline">
+                {copy(soundEnabled ? 'Sound on' : 'Sound off')}
+              </span>
+            </button>
+          </div>
+        </header>
 
       {!isDesktop && mobileHashCanvasMode && activeCanvas.type !== 'empty' ? (
-        <div className="space-y-3 p-3">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
           <div className="flex items-center justify-between gap-2">
             <Button
               type="button"
@@ -1313,53 +1794,178 @@ export function AssistantWorkspace({
             </button>
           </div>
 
-          <div className={styles.split}>
-            <section className={styles.chatColumn} aria-label={copy('Assistant conversation')}>
-              {(activeCanvas.type !== 'empty' || proposal) && (
-                <div className={styles.mobileCanvasSummaryCard}>
-                  <div className="min-w-0">
-                    <strong className="block truncate text-sm font-semibold text-foreground">
-                      {copy(activeCanvas.type === 'empty' ? 'Saved stock review' : activeCanvasTitle)}
-                    </strong>
-                    <span className="text-xs text-muted-foreground">
-                      {copy('Tap to inspect and approve on Canvas')}
-                    </span>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => {
-                      if (activeCanvas.type === 'empty' && proposal) {
-                        setActiveCanvas({ type: 'stock_review', jobId: proposal.job });
-                      }
-                      setMobileDrawerOpen(true);
-                    }}
-                    className="min-h-11 shrink-0"
-                  >
-                    {copy('Open')}
-                  </Button>
+          <LayoutGroup>
+            <div
+              ref={splitRef}
+              className={styles.split}
+              data-centered={isCentered ? 'true' : undefined}
+              style={
+                isDesktop && !isCentered && !canvasExpanded
+                  ? ({ '--ws-chat-w': `${chatRailWidth}px` } as React.CSSProperties)
+                  : undefined
+              }
+            >
+              {(!isDesktop || !canvasExpanded || isCentered) && (
+                <motion.section
+                  layout
+                  transition={SPLIT_SPRING}
+                  className={styles.chatColumn}
+                  aria-label={copy('Assistant conversation')}
+                >
+                  {(activeCanvas.type !== 'empty' || proposal) && (
+                    <div className={styles.mobileCanvasSummaryCard}>
+                      <div className="min-w-0">
+                        <strong className="block truncate text-sm font-semibold text-foreground">
+                          {copy(activeCanvas.type === 'empty' ? 'Saved stock review' : activeCanvasTitle)}
+                        </strong>
+                        <span className="text-xs text-muted-foreground">
+                          {copy('Tap to inspect and approve on Canvas')}
+                        </span>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => {
+                          if (activeCanvas.type === 'empty' && proposal) {
+                            setActiveCanvas({ type: 'stock_review', jobId: proposal.job });
+                          }
+                          setMobileDrawerOpen(true);
+                        }}
+                        className="min-h-11 shrink-0"
+                      >
+                        {copy('Open')}
+                      </Button>
+                    </div>
+                  )}
+
+                  <ChatPane
+                    scope={scope}
+                    messages={messages}
+                    isOnline={online}
+                    busy={chatBusy}
+                    liveSteps={liveSteps}
+                    streamingText={streamingText}
+                    error={chatError}
+                    centered={isCentered}
+                    speedMode={speedMode}
+                    onSpeedModeChange={setSpeedMode}
+                    marketPriceLookup={marketPriceLookup}
+                    onMarketPriceLookupChange={setMarketPriceLookup}
+                    soundEnabled={soundEnabled}
+                    hasActiveDraft={Boolean(proposal)}
+                    onSendMessage={sendChatTurn}
+                    onStopStreaming={stopStreaming}
+                    onOpenCanvas={openCanvas}
+                    onError={setChatError}
+                  />
+                </motion.section>
+              )}
+
+              {showDesktopCanvas && !canvasExpanded && (
+                <div
+                  role="separator"
+                  tabIndex={0}
+                  aria-orientation="vertical"
+                  aria-label={copy('Resize chat and canvas panels')}
+                  aria-valuemin={CHAT_RAIL_MIN}
+                  aria-valuemax={CHAT_RAIL_MAX}
+                  aria-valuenow={chatRailWidth}
+                  data-dragging={isDraggingSplit ? 'true' : undefined}
+                  className={styles.resizeHandle}
+                  onDoubleClick={() => updateChatRailWidth(CHAT_RAIL_DEFAULT)}
+                  onKeyDown={event => {
+                    const step = event.shiftKey ? 32 : 16;
+                    if (event.key === 'ArrowLeft') {
+                      event.preventDefault();
+                      updateChatRailWidth(prev => prev - step);
+                    } else if (event.key === 'ArrowRight') {
+                      event.preventDefault();
+                      updateChatRailWidth(prev => prev + step);
+                    } else if (event.key === 'Home') {
+                      event.preventDefault();
+                      updateChatRailWidth(CHAT_RAIL_MIN);
+                    } else if (event.key === 'End') {
+                      event.preventDefault();
+                      updateChatRailWidth(CHAT_RAIL_MAX);
+                    }
+                  }}
+                  onPointerDown={event => {
+                    event.preventDefault();
+                    setIsDraggingSplit(true);
+                    const onMove = (moveEvent: PointerEvent) => {
+                      const rect = splitRef.current?.getBoundingClientRect();
+                      if (!rect) return;
+                      updateChatRailWidth(moveEvent.clientX - rect.left);
+                    };
+                    const onUp = () => {
+                      setIsDraggingSplit(false);
+                      window.removeEventListener('pointermove', onMove);
+                      window.removeEventListener('pointerup', onUp);
+                      window.removeEventListener('pointercancel', onUp);
+                    };
+                    window.addEventListener('pointermove', onMove);
+                    window.addEventListener('pointerup', onUp);
+                    window.addEventListener('pointercancel', onUp);
+                  }}
+                >
+                  <span className={styles.resizeGrip} aria-hidden="true" />
                 </div>
               )}
 
-              <ChatPane
-                scope={scope}
-                messages={messages}
-                isOnline={online}
-                busy={chatBusy}
-                liveSteps={liveSteps}
-                error={chatError}
-                onSendMessage={sendChatTurn}
-                onOpenCanvas={openCanvas}
-                onError={setChatError}
-              />
-            </section>
-
-            {isDesktop && (
-              <section className={styles.canvasColumn} aria-label={copy('Interactive workspace canvas')}>
-                {renderCanvasContent()}
-              </section>
-            )}
-          </div>
+              <AnimatePresence initial={false}>
+                {showDesktopCanvas && (
+                  <motion.section
+                    key="desktop-canvas"
+                    layout
+                    initial={{ opacity: 0, x: 18 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={{ opacity: 0, x: 18 }}
+                    transition={SPLIT_SPRING}
+                    className={styles.canvasColumn}
+                    aria-label={copy('Interactive workspace canvas')}
+                  >
+                    <div className={styles.canvasToolbar}>
+                      <span className="text-xs font-semibold uppercase tracking-wider text-[var(--c-textMuted)]">
+                        {copy(activeCanvasTitle)}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          aria-pressed={canvasExpanded}
+                          aria-label={copy(canvasExpanded ? 'Collapse canvas' : 'Expand canvas')}
+                          onClick={() => setCanvasExpanded(prev => !prev)}
+                          className="min-h-11 px-3 text-xs"
+                        >
+                          {canvasExpanded ? (
+                            <Minimize2 className="size-3.5" aria-hidden="true" />
+                          ) : (
+                            <Maximize2 className="size-3.5" aria-hidden="true" />
+                          )}
+                          <span>{copy(canvasExpanded ? 'Show chat' : 'Expand')}</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          aria-label={copy('Close canvas')}
+                          onClick={() => {
+                            setCanvasExpanded(false);
+                            setActiveCanvas({ type: 'empty' });
+                          }}
+                          className="min-h-11 min-w-11"
+                        >
+                          <X className="size-4" aria-hidden="true" />
+                        </Button>
+                      </div>
+                    </div>
+                    {renderCanvasContent()}
+                  </motion.section>
+                )}
+              </AnimatePresence>
+            </div>
+          </LayoutGroup>
         </>
       )}
 
@@ -1407,7 +2013,7 @@ export function AssistantWorkspace({
         }}
         onNewConversation={() => {
           setConversationId(null);
-          setConversationTitle('Trackasuwa assistant');
+          setConversationTitle('TracKasuwa assistant');
           setMessages([]);
           setChatError('');
           setActiveCanvas({ type: 'empty' });
@@ -1415,7 +2021,7 @@ export function AssistantWorkspace({
         onConversationDeleted={deletedId => {
           if (deletedId === conversationId) {
             setConversationId(null);
-            setConversationTitle('Trackasuwa assistant');
+            setConversationTitle('TracKasuwa assistant');
             setMessages([]);
           }
         }}
@@ -1487,6 +2093,7 @@ export function AssistantWorkspace({
           </div>
         </DialogContent>
       </Dialog>
-    </div>
+      </div>
+    </MotionConfig>
   );
 }

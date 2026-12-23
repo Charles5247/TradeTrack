@@ -62,7 +62,11 @@ export async function POST(request: Request) {
 
 export async function DELETE(request: Request) {
   try {
-    const { db, org, profile } = await authorizeMemoryContext(request);
+    if (!sameRequestOrigin(request)) {
+      throw new AIApiError(403, 'FORBIDDEN', 'Open the assistant from this application.');
+    }
+    const { db, org, profile } = await apiContext(['business_owner']);
+    assertExpectedAccount(request, profile);
     const id = new URL(request.url).searchParams.get('id');
     if (!id || !uuidSchema.safeParse(id).success) {
       throw new AIApiError(400, 'INVALID_REQUEST', 'Provide a valid memory entry ID.');

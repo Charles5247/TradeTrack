@@ -3,7 +3,7 @@ import { hasAIEntitlement } from '@/lib/ai/entitlement';
 import { getAIProvider } from '@/lib/ai/provider';
 import { isLocalPriceSearchEnabled } from '@/lib/ai/local-price';
 import { deliveryAdapter } from '@/lib/ai/delivery';
-import { periodComparison, recentAnalysis } from '@/lib/ai/analysis';
+import { getBusinessAnalytics } from '@/lib/ai/analytics-engine';
 import { z } from 'zod';
 import { assertExpectedAccount } from '@/lib/auth/expected-account';
 import { sameRequestOrigin } from '@/lib/auth/same-origin';
@@ -12,20 +12,13 @@ import { AIApiError, mapAIRpcError, toAIApiErrorResponse } from '@/lib/ai/api-er
 import type { Database } from '@/lib/supabase/types';
 import { prepareStockSpreadsheet } from '@/lib/ai/stock-spreadsheet';
 import { stockSpreadsheetTextLimit } from '@/lib/imports/stock-intake-file';
+import { retrySupabaseRpc } from '@/lib/ai/transient-retry';
 
 const intakeSourceSchema = z.object({
   kind: z.enum(['text', 'csv', 'xlsx']), text: z.string().min(1).max(stockSpreadsheetTextLimit), file_name: z.string().max(255).optional(),
 }).strict();
 type ActionFunction = 'reserve_ai_job' | 'finish_ai_job' | 'approve_ai_job'
   | 'set_ai_preferences' | 'reserve_ai_delivery' | 'complete_ai_delivery' | 'attach_ai_stock_source';
-const productSchema = z.object({ id: z.string(), name: z.string(), cost_price: z.number() });
-const inventorySchema = z.object({ id: z.string(), product_id: z.string(), quantity: z.number() });
-const saleSchema = z.object({ id: z.string(), created_at: z.string(), total: z.number(), status: z.string(),
-  cashier_id: z.string().nullable().optional(), sale_items: z.array(z.object({
-    product_id: z.string(), quantity: z.number(), unit_price: z.number().optional(),
-  })).nullable().optional().transform(value => value ?? []),
-});
-const reversalSchema = z.object({ id: z.string(), sale_id: z.string(), kind: z.string() });
 
 async function context(request: Request) {
   if (!sameRequestOrigin(request)) {
@@ -33,7 +26,7 @@ async function context(request: Request) {
   }
   const ctx = await apiContext(['business_owner']);
   const db = ctx.db;
-  const { data, error } = await db.rpc('verify_business_subscription');
+  const { data, error } = await retrySupabaseRpc(async () => db.rpc('verify_business_subscription'));
   if (error) {
     throw new AIApiError(503, 'AI_UNAVAILABLE', 'Assistant service is unavailable right now.');
   }
@@ -41,7 +34,10 @@ async function context(request: Request) {
     throw new AIApiError(403, 'AI_ENTITLEMENT_REQUIRED', 'AI requires an active introductory period or Growth plan and above.');
   }
   const rpc = async <Name extends ActionFunction>(name: Name, args: Database['public']['Functions'][Name]['Args']) => {
-    const result = await db.rpc(name, args);
+    const idempotent = name === 'attach_ai_stock_source' || name === 'finish_ai_job' || name === 'set_ai_preferences' || name === 'approve_ai_job';
+    const result = idempotent
+      ? await retrySupabaseRpc(async () => db.rpc(name, args))
+      : await db.rpc(name, args);
     if (result.error) throw mapAIRpcError(result.error.message);
     return result.data;
   };
@@ -65,7 +61,7 @@ export async function GET(request: Request) {
         invoicePhoto: typeof provider?.mapInvoiceImage === 'function',
         inventoryVoice: typeof provider?.transcribeInventoryAudio === 'function',
         localPrices: isLocalPriceSearchEnabled(),
-        priceWrites: process.env.AI_PRICE_WRITES_ENABLED === 'true',
+        priceWrites: process.env.AI_PRICE_WRITES_ENABLED !== 'false',
       },
     }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (e) { return failure(e); }
@@ -178,24 +174,61 @@ export async function POST(request: Request) {
         const rows = await provider.mapInventory(text);
         output = { rows: fallback ? fallback.validateProviderRows(rows) : rows, stub: provider.stub };
       } else {
-        const read = async (table: 'products' | 'inventory' | 'sales' | 'financial_reversals', columns: string) => {
-          const rows: unknown[] = [];
-          for (let start = 0; ; start += 1000) {
-            const { data, error } = await db.from(table).select(columns).eq('organization_id', org).order('id').range(start, start + 999);
-            if (error) throw new AIApiError(503, 'AI_UNAVAILABLE', 'Assistant service is unavailable right now.');
-            rows.push(...data); if (data.length < 1000) return rows;
-          }
+        const analytics = await getBusinessAnalytics(db, org, { preset: '30d', warehouseId: 'all', compare: true });
+        const productIds = new Set([
+          ...analytics.topProducts.map(p => p.productId),
+          ...analytics.slowProducts.map(p => p.productId),
+          ...analytics.lowStockItems.map(p => p.productId),
+        ]);
+        const slowStockById = new Map(analytics.slowProducts.map(p => [p.productId, p.stock]));
+        const lowStockById = new Map(analytics.lowStockItems.map(p => [p.productId, p.stock]));
+        const comparison = {
+          current: {
+            from: analytics.period.from,
+            to: analytics.period.to,
+            sales: analytics.kpis.transactionCount,
+            revenue: analytics.kpis.netRevenue,
+          },
+          previous: {
+            from: analytics.comparisonPeriod?.from ?? '',
+            to: analytics.comparisonPeriod?.to ?? '',
+            sales: 0,
+            revenue: 0,
+          },
+          changePercent: analytics.kpis.deltas.netRevenuePercent,
+          missingItemSales: 0,
+          topProducts: analytics.topProducts.slice(0, 5).map(p => ({
+            name: p.name,
+            units: p.unitsSold,
+            revenue: p.revenue,
+          })),
         };
-        const raw = await Promise.all([read('products', 'id,name,cost_price'), read('inventory', 'id,product_id,quantity'), read('sales', 'id,total,status,created_at,cashier_id,sale_items(product_id,quantity,unit_price)'), read('financial_reversals', 'id,sale_id,kind')]);
-        const products = z.array(productSchema).parse(raw[0]), inventory = z.array(inventorySchema).parse(raw[1]);
-        const sales = z.array(saleSchema).parse(raw[2]), reversals = z.array(reversalSchema).parse(raw[3]);
-        const reversed = new Set(reversals.filter(r => r.kind !== 'vendor_payment_correction').map(r => r.sale_id));
-        const currentSales = sales.filter(s => s.status === 'completed' && !reversed.has(s.id));
-        const stock = products.map(p => ({ name: p.name, quantity: inventory.filter(i => i.product_id === p.id).reduce((n, i) => n + Number(i.quantity), 0), cost: Number(p.cost_price) }));
-        const comparison = periodComparison(products, currentSales);
-        const insights = await provider.insights({ analysis: recentAnalysis(products, inventory, currentSales), comparison, productCount: products.length, unitsOnHand: stock.reduce((n, p) => n + p.quantity, 0), stockCost: stock.reduce((n, p) => n + p.quantity * p.cost, 0), salesTotal: currentSales.reduce((n, s) => n + Number(s.total), 0), saleCount: currentSales.length, lowStock: stock.filter(p => p.quantity <= 5).slice(0, 20).map(({ name, quantity }) => ({ name, quantity })) }, body.question);
-        const figures = `${comparison.current.from} to ${comparison.current.to}: ${comparison.current.sales} sales, ₦${comparison.current.revenue.toFixed(2)}. Previous ${comparison.previous.from} to ${comparison.previous.to}: ${comparison.previous.sales} sales, ₦${comparison.previous.revenue.toFixed(2)}.`;
-        output = { insights, comparison, summary: [figures, ...insights.map(i => `${i.title}: ${i.message}`)].join('\n'), stub: provider.stub };
+        const insights = await provider.insights({
+          productCount: productIds.size,
+          unitsOnHand: analytics.slowProducts.reduce((sum, p) => sum + p.stock, 0),
+          stockCost: 0,
+          salesTotal: analytics.kpis.netRevenue,
+          saleCount: analytics.kpis.transactionCount,
+          lowStock: analytics.lowStockItems.slice(0, 20).map(({ name, stock }) => ({ name, quantity: stock })),
+          comparison,
+          analysis: {
+            windowDays: analytics.period.days,
+            observedDays: analytics.period.days,
+            salesTotal: analytics.kpis.netRevenue,
+            saleCount: analytics.kpis.transactionCount,
+            products: analytics.topProducts.map(p => ({
+              name: p.name,
+              stock: slowStockById.get(p.productId) ?? lowStockById.get(p.productId) ?? 0,
+              unitsSold: p.unitsSold,
+              dailyUnits: analytics.period.days > 0 ? p.unitsSold / analytics.period.days : 0,
+              estimatedDaysLeft: null,
+            })),
+            staff: [],
+            limitations: analytics.limitations,
+          },
+        }, body.question);
+        const figures = `${analytics.period.from} to ${analytics.period.to}: ${analytics.kpis.transactionCount} sales, ₦${analytics.kpis.netRevenue.toFixed(2)}.`;
+        output = { insights, comparison, analytics, summary: [figures, ...insights.map(i => `${i.title}: ${i.message}`)].join('\n'), stub: provider.stub };
       }
       await rpc('finish_ai_job', { job, output, failed: false });
       return Response.json({ job, ...output });

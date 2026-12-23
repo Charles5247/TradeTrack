@@ -1,8 +1,10 @@
 import { z } from 'zod';
+import { lagosDay } from '@/lib/accounting/reconciliation';
 import { AIApiError } from '@/lib/ai/api-error';
 import {
   analyticsQuerySchema,
   type AnalyticsDailyPoint,
+  type AnalyticsExpenseCategorySummary,
   type AnalyticsLowStockItem,
   type AnalyticsPaymentMethod,
   type AnalyticsPaymentMixItem,
@@ -10,6 +12,7 @@ import {
   type AnalyticsQueryInput,
   type AnalyticsSlowProduct,
   type AnalyticsTopProduct,
+  type AnalyticsTransferSuggestion,
   type BusinessAnalyticsResponse,
 } from '@/lib/ai/analytics-contract';
 
@@ -18,7 +21,15 @@ export type { BusinessAnalyticsResponse } from '@/lib/ai/analytics-contract';
 const DAY_MS = 86_400_000;
 const PAGE_SIZE = 1000;
 
-const finiteNumber = z.coerce.number().finite();
+const finiteNumber = z.union([
+  z.number().finite(),
+  z
+    .string()
+    .trim()
+    .min(1)
+    .transform((v) => Number(v))
+    .refine((v) => Number.isFinite(v), 'Expected finite numeric value'),
+]);
 const optionalFiniteNumber = z
   .union([z.number(), z.string(), z.null(), z.undefined()])
   .optional()
@@ -61,6 +72,15 @@ const saleItemRowSchema = z.object({
   total: optionalFiniteNumber.optional(),
 });
 
+const paymentBreakdownSchema = z
+  .object({
+    cash: optionalFiniteNumber,
+    transfer: optionalFiniteNumber,
+    pos_terminal: optionalFiniteNumber,
+  })
+  .nullable()
+  .optional();
+
 const saleRowSchema = z.object({
   id: z.string(),
   warehouse_id: z.string().nullable().optional().transform((v) => v ?? ''),
@@ -74,6 +94,7 @@ const saleRowSchema = z.object({
     .enum(['cash', 'transfer', 'pos_terminal', 'split', 'partial'])
     .optional()
     .default('cash'),
+  payment_breakdown: paymentBreakdownSchema,
   payment_status: z.string().optional().default('paid'),
   status: z.string(),
   created_at: z.string(),
@@ -92,12 +113,25 @@ const reversalRowSchema = z.object({
   created_at: z.string().optional(),
 });
 
+const expenseRowSchema = z.object({
+  id: z.string(),
+  amount: finiteNumber,
+  category: z.string(),
+  incurred_at: z.string(),
+});
+
+const expenseVoidRowSchema = z.object({
+  expense_id: z.string(),
+});
+
 export interface AnalyticsDataset {
   warehouses: Array<z.input<typeof warehouseRowSchema>>;
   products: Array<z.input<typeof productRowSchema>>;
   inventory: Array<z.input<typeof inventoryRowSchema>>;
   sales: Array<z.input<typeof saleRowSchema>>;
   reversals: Array<z.input<typeof reversalRowSchema>>;
+  expenses?: Array<z.input<typeof expenseRowSchema>>;
+  expenseVoids?: Array<z.input<typeof expenseVoidRowSchema>>;
 }
 
 interface ParsedSale {
@@ -110,6 +144,7 @@ interface ParsedSale {
   amount_paid: number;
   change_amount: number;
   payment_method: AnalyticsPaymentMethod;
+  payment_breakdown?: { cash: number; transfer: number; pos_terminal: number } | null;
   payment_status: string;
   status: string;
   created_at: string;
@@ -148,21 +183,25 @@ function round1(value: number): number {
   return Math.round((value + Number.EPSILON) * 10) / 10;
 }
 
-function toUtcDateString(date: Date): string {
-  return date.toISOString().slice(0, 10);
+function addCalendarDays(isoDate: string, deltaDays: number): string {
+  const ms = Date.parse(`${isoDate}T00:00:00.000Z`) + deltaDays * DAY_MS;
+  return new Date(ms).toISOString().slice(0, 10);
 }
 
-function addUtcDays(isoDate: string, deltaDays: number): string {
-  const ms = Date.parse(`${isoDate}T00:00:00.000Z`) + deltaDays * DAY_MS;
-  return toUtcDateString(new Date(ms));
+function lagosDayStartMs(isoDate: string): number {
+  return Date.parse(`${isoDate}T00:00:00.000+01:00`);
+}
+
+function lagosDayEndMs(isoDate: string): number {
+  return Date.parse(`${isoDate}T23:59:59.999+01:00`);
 }
 
 function formatDayLabel(isoDate: string): string {
   return new Intl.DateTimeFormat('en-NG', {
     month: 'short',
     day: 'numeric',
-    timeZone: 'UTC',
-  }).format(new Date(`${isoDate}T00:00:00.000Z`));
+    timeZone: 'Africa/Lagos',
+  }).format(new Date(`${isoDate}T12:00:00.000+01:00`));
 }
 
 export function resolveAnalyticsPeriod(
@@ -170,9 +209,7 @@ export function resolveAnalyticsPeriod(
   nowInput: Date | number = new Date(),
 ): ResolvedAnalyticsPeriod {
   const now = typeof nowInput === 'number' ? new Date(nowInput) : nowInput;
-  const todayStr = toUtcDateString(
-    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())),
-  );
+  const todayStr = lagosDay(now.toISOString());
 
   let from: string;
   let to: string;
@@ -181,17 +218,17 @@ export function resolveAnalyticsPeriod(
   switch (query.preset) {
     case '7d':
       to = todayStr;
-      from = addUtcDays(to, -6);
+      from = addCalendarDays(to, -6);
       label = 'Last 7 days';
       break;
     case '30d':
       to = todayStr;
-      from = addUtcDays(to, -29);
+      from = addCalendarDays(to, -29);
       label = 'Last 30 days';
       break;
     case '90d':
       to = todayStr;
-      from = addUtcDays(to, -89);
+      from = addCalendarDays(to, -89);
       label = 'Last 90 days';
       break;
     case 'this_month':
@@ -206,19 +243,22 @@ export function resolveAnalyticsPeriod(
       break;
   }
 
-  const startMs = Date.parse(`${from}T00:00:00.000Z`);
-  const endMs = Date.parse(`${to}T23:59:59.999Z`);
-  const days = Math.max(1, Math.floor((Date.parse(`${to}T00:00:00.000Z`) - startMs) / DAY_MS) + 1);
+  const startMs = lagosDayStartMs(from);
+  const endMs = lagosDayEndMs(to);
+  const days = Math.max(
+    1,
+    Math.floor((Date.parse(`${to}T00:00:00.000Z`) - Date.parse(`${from}T00:00:00.000Z`)) / DAY_MS) + 1,
+  );
 
   let comparison: ResolvedAnalyticsPeriod['comparison'] = null;
   if (query.compare) {
-    const prevTo = addUtcDays(from, -1);
-    const prevFrom = addUtcDays(prevTo, -(days - 1));
+    const prevTo = addCalendarDays(from, -1);
+    const prevFrom = addCalendarDays(prevTo, -(days - 1));
     comparison = {
       from: prevFrom,
       to: prevTo,
-      startMs: Date.parse(`${prevFrom}T00:00:00.000Z`),
-      endMs: Date.parse(`${prevTo}T23:59:59.999Z`),
+      startMs: lagosDayStartMs(prevFrom),
+      endMs: lagosDayEndMs(prevTo),
     };
   }
 
@@ -239,6 +279,10 @@ function summarizePeriodFinancials(
   let costedRevenue = 0;
   let costedGrossProfit = 0;
   let missingItemSales = 0;
+  let cashCollected = 0;
+  let transferCollected = 0;
+  let posTerminalCollected = 0;
+  let splitUnallocated = 0;
 
   for (const sale of sales) {
     netRevenue += sale.total;
@@ -251,6 +295,20 @@ function summarizePeriodFinancials(
     );
     collectedAmount += collectedForSale;
     outstandingBalance += Math.max(0, sale.total - collectedForSale);
+
+    if (sale.payment_method === 'cash') {
+      cashCollected += collectedForSale;
+    } else if (sale.payment_method === 'transfer') {
+      transferCollected += collectedForSale;
+    } else if (sale.payment_method === 'pos_terminal') {
+      posTerminalCollected += collectedForSale;
+    } else if (sale.payment_method === 'split' && sale.payment_breakdown) {
+      cashCollected += sale.payment_breakdown.cash;
+      transferCollected += sale.payment_breakdown.transfer;
+      posTerminalCollected += sale.payment_breakdown.pos_terminal;
+    } else {
+      splitUnallocated += collectedForSale;
+    }
 
     if (sale.sale_items.length === 0) {
       missingItemSales += 1;
@@ -287,6 +345,10 @@ function summarizePeriodFinancials(
     averageBasket,
     collectedAmount: round2(collectedAmount),
     outstandingBalance: round2(outstandingBalance),
+    cashCollected: round2(cashCollected),
+    transferCollected: round2(transferCollected),
+    posTerminalCollected: round2(posTerminalCollected),
+    splitUnallocated: round2(splitUnallocated),
     grossProfit,
     rawGrossProfit: costedUnits > 0 ? costedGrossProfit : null,
     grossMarginPercent,
@@ -313,6 +375,8 @@ export function computeBusinessAnalytics(
   const inventory = z.array(inventoryRowSchema).parse(dataset.inventory);
   const rawSales = z.array(saleRowSchema).parse(dataset.sales);
   const reversals = z.array(reversalRowSchema).parse(dataset.reversals);
+  const expenses = z.array(expenseRowSchema).parse(dataset.expenses ?? []);
+  const expenseVoids = z.array(expenseVoidRowSchema).parse(dataset.expenseVoids ?? []);
 
   if (
     query.warehouseId !== 'all' &&
@@ -329,7 +393,7 @@ export function computeBusinessAnalytics(
 
   const parsedSales: ParsedSale[] = rawSales.map((s) => {
     const createdMs = Date.parse(s.created_at);
-    const dateKey = Number.isFinite(createdMs) ? toUtcDateString(new Date(createdMs)) : '';
+    const dateKey = Number.isFinite(createdMs) ? lagosDay(s.created_at) : '';
     const items = s.sale_items.map((item) => ({
       product_id: item.product_id,
       quantity: item.quantity,
@@ -402,7 +466,36 @@ export function computeBusinessAnalytics(
     ? summarizePeriodFinancials(previousSales, productCostMap)
     : null;
 
-  // Daily series (zero-filled for every date in [from..to])
+  // Non-voided business expenses in period
+  const voidedExpenseIds = new Set(expenseVoids.map((v) => v.expense_id));
+  const periodExpenses = expenses.filter((e) => {
+    if (voidedExpenseIds.has(e.id)) return false;
+    const ms = Date.parse(e.incurred_at);
+    return Number.isFinite(ms) && ms >= period.startMs && ms <= period.endMs;
+  });
+
+  const expenseGroups = new Map<string, { amount: number; count: number }>();
+  for (const exp of periodExpenses) {
+    const entry = expenseGroups.get(exp.category) ?? { amount: 0, count: 0 };
+    entry.amount += exp.amount;
+    entry.count += 1;
+    expenseGroups.set(exp.category, entry);
+  }
+  const expensesByCategory: AnalyticsExpenseCategorySummary[] = [...expenseGroups.entries()]
+    .map(([category, entry]) => ({
+      category,
+      amount: round2(entry.amount),
+      count: entry.count,
+    }))
+    .sort((a, b) => b.amount - a.amount || a.category.localeCompare(b.category));
+  const totalExpenses = round2(periodExpenses.reduce((sum, e) => sum + e.amount, 0));
+  const expenseCount = periodExpenses.length;
+  const netOperatingProfit =
+    currentSummary.grossProfit !== null
+      ? round2(currentSummary.grossProfit - totalExpenses)
+      : null;
+
+  // Daily series (zero-filled for every date in [from..to] in Africa/Lagos)
   const dailyBuckets = new Map<
     string,
     {
@@ -413,7 +506,7 @@ export function computeBusinessAnalytics(
     }
   >();
   for (let i = 0; i < period.days; i += 1) {
-    const date = addUtcDays(period.from, i);
+    const date = addCalendarDays(period.from, i);
     dailyBuckets.set(date, {
       netRevenue: 0,
       transactions: 0,
@@ -574,6 +667,54 @@ export function computeBusinessAnalytics(
       return aDays - bDays || a.stock - b.stock;
     });
 
+  // Cross-warehouse transfer suggestions: another warehouse has surplus > 2x min_stock_level
+  const inventoryByProduct = new Map<string, typeof inventory>();
+  for (const inv of inventory) {
+    const list = inventoryByProduct.get(inv.product_id) ?? [];
+    list.push(inv);
+    inventoryByProduct.set(inv.product_id, list);
+  }
+
+  const transferSuggestions: AnalyticsTransferSuggestion[] = [];
+  for (const low of lowStockItems) {
+    const siblings = inventoryByProduct.get(low.productId) ?? [];
+    let best: { warehouseId: string; surplus: number } | null = null;
+    for (const candidate of siblings) {
+      if (candidate.warehouse_id === low.warehouseId) continue;
+      const surplus = candidate.quantity - 2 * candidate.min_stock_level;
+      if (surplus <= 0) continue;
+      if (
+        !best ||
+        surplus > best.surplus ||
+        (surplus === best.surplus && candidate.warehouse_id < best.warehouseId)
+      ) {
+        best = { warehouseId: candidate.warehouse_id, surplus };
+      }
+    }
+    if (!best) continue;
+    const suggestedTransferQty = Math.min(
+      best.surplus,
+      Math.max(1, low.minStockLevel * 2 - low.stock),
+    );
+    transferSuggestions.push({
+      productId: low.productId,
+      productName: low.name,
+      sku: low.sku,
+      fromWarehouseId: best.warehouseId,
+      fromWarehouseName: warehouseMap.get(best.warehouseId)?.name ?? 'Warehouse',
+      toWarehouseId: low.warehouseId,
+      toWarehouseName: low.warehouseName,
+      availableSurplus: best.surplus,
+      suggestedTransferQty,
+    });
+  }
+  transferSuggestions.sort(
+    (a, b) => b.suggestedTransferQty - a.suggestedTransferQty || a.productName.localeCompare(b.productName),
+  );
+  if (transferSuggestions.length > 25) {
+    transferSuggestions.length = 25;
+  }
+
   const limitations: string[] = [
     'Cancelled, refunded, and reversed sales are excluded from revenue and profit totals.',
   ];
@@ -592,6 +733,11 @@ export function computeBusinessAnalytics(
       'Days-of-stock estimates assume the observed daily sales pace continues and are not a guarantee.',
     );
   }
+  if (query.warehouseId !== 'all' && expenseCount > 0) {
+    limitations.push(
+      'Shop expenses are recorded at the business level and are not filtered by warehouse.',
+    );
+  }
 
   return {
     period: {
@@ -603,6 +749,7 @@ export function computeBusinessAnalytics(
     comparisonPeriod: period.comparison
       ? { from: period.comparison.from, to: period.comparison.to }
       : null,
+    timezone: 'Africa/Lagos',
     warehouses: warehouses.map((w) => ({
       id: w.id,
       name: w.name,
@@ -625,6 +772,13 @@ export function computeBusinessAnalytics(
       uncostedUnits: currentSummary.uncostedUnits,
       costCoveragePercent: currentSummary.costCoveragePercent,
       lowStockCount: lowStockItems.length,
+      totalExpenses,
+      expenseCount,
+      netOperatingProfit,
+      cashCollected: currentSummary.cashCollected,
+      transferCollected: currentSummary.transferCollected,
+      posTerminalCollected: currentSummary.posTerminalCollected,
+      splitUnallocated: currentSummary.splitUnallocated,
       deltas: {
         netRevenuePercent: previousSummary
           ? pctDelta(currentSummary.netRevenue, previousSummary.netRevenue)
@@ -642,6 +796,8 @@ export function computeBusinessAnalytics(
     topProducts,
     slowProducts,
     lowStockItems,
+    expensesByCategory,
+    transferSuggestions,
     limitations,
   };
 }
@@ -656,6 +812,10 @@ interface SupabasePagedClient {
       };
     };
   };
+  rpc?: (
+    fn: string,
+    args?: Record<string, unknown>,
+  ) => PromiseLike<{ data: unknown; error: { message?: string } | null }>;
 }
 
 async function readAllPaged(
@@ -682,6 +842,18 @@ async function readAllPaged(
   }
 }
 
+function isAnalyticsRpcPayload(value: unknown): value is BusinessAnalyticsResponse {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.period === 'object' &&
+    candidate.period !== null &&
+    typeof candidate.kpis === 'object' &&
+    candidate.kpis !== null &&
+    Array.isArray(candidate.dailySeries)
+  );
+}
+
 export async function getBusinessAnalytics(
   db: unknown,
   organizationId: string,
@@ -689,7 +861,37 @@ export async function getBusinessAnalytics(
   nowInput: Date | number = new Date(),
 ): Promise<BusinessAnalyticsResponse> {
   const query = analyticsQuerySchema.parse(queryInput);
+  const period = resolveAnalyticsPeriod(query, nowInput);
   const client = db as SupabasePagedClient;
+
+  if (typeof client?.rpc === 'function') {
+    const { data, error } = await client.rpc('get_ai_business_analytics', {
+      p_from: period.from,
+      p_to: period.to,
+      p_prev_from: period.comparison?.from ?? null,
+      p_prev_to: period.comparison?.to ?? null,
+      p_warehouse_id: query.warehouseId === 'all' ? null : query.warehouseId,
+    });
+
+    if (error && typeof error.message === 'string' && error.message.startsWith('INVALID_REQUEST:')) {
+      throw new AIApiError(
+        400,
+        'INVALID_REQUEST',
+        error.message.replace(/^INVALID_REQUEST:\s*/, '') || 'Check the selected date range and warehouse filter.',
+      );
+    }
+
+    if (!error && isAnalyticsRpcPayload(data)) {
+      return {
+        ...data,
+        timezone: 'Africa/Lagos',
+        period: {
+          ...data.period,
+          label: period.label,
+        },
+      };
+    }
+  }
 
   const [warehouses, products, inventory, sales, reversals] = await Promise.all([
     readAllPaged(client, 'warehouses', 'id,name,is_main', organizationId),

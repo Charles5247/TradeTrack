@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import { apiContext } from '@/lib/auth/api-context';
 import { assertExpectedAccount } from '@/lib/auth/expected-account';
@@ -13,11 +14,16 @@ import {
   canvasViewSchema,
   openStockDraftSummarySchema,
   type AgentStepEvent,
+  type ChatStreamEvent,
 } from '@/lib/ai/harness/types';
 
 const NO_STORE = { 'Cache-Control': 'private, no-store' };
+const FAST_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const DEEP_GEMINI_MODEL = 'gemini-3.8-flash';
 const MAX_CHAT_TURNS_PER_HOUR = 40;
 const MAX_IMAGE_BYTES = 2_000_000;
+const MAX_PDF_BYTES = 4_000_000;
+const MAX_PDF_DATA_URL_LENGTH = 5_600_000;
 
 const chatRequestSchema = z.object({
   conversationId: uuidSchema.optional(),
@@ -25,14 +31,18 @@ const chatRequestSchema = z.object({
   inputMode: z.enum(['text', 'voice', 'file']).default('text'),
   activeCanvas: canvasViewSchema.default({ type: 'empty' }),
   openStockDraftSummary: openStockDraftSummarySchema.optional(),
+  speedMode: z.enum(['fast', 'deep']).default('fast'),
+  marketPriceLookup: z.boolean().optional(),
+  liveHaulSegment: z.boolean().optional(),
   pageContext: z.object({
     route: z.string().max(120),
     entityId: uuidSchema.optional(),
   }).strict().optional(),
   attachment: z.object({
-    kind: z.enum(['csv', 'xlsx', 'image']),
+    kind: z.enum(['csv', 'xlsx', 'pdf', 'image']),
     text: z.string().max(200_000).optional(),
     imageDataUrl: z.string().max(3_000_000).optional(),
+    pdfDataUrl: z.string().max(5_600_000).optional(),
     fileName: z.string().max(255).optional(),
   }).strict().optional(),
 }).strict();
@@ -66,7 +76,7 @@ function hasValidImageMagicBytes(bytes: Buffer, mime: string): boolean {
 
 function validateAndMeasureAttachment(
   attachment: NonNullable<z.infer<typeof chatRequestSchema>['attachment']>,
-): { kind: 'csv' | 'xlsx' | 'image'; fileName?: string; byteLength: number; scrubbedText?: string } {
+): { kind: 'csv' | 'xlsx' | 'pdf' | 'image'; fileName?: string; byteLength: number; scrubbedText?: string } {
   if (attachment.kind === 'image') {
     const dataUrl = attachment.imageDataUrl ?? '';
     const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl);
@@ -84,6 +94,30 @@ function validateAndMeasureAttachment(
     }
     return {
       kind: 'image',
+      ...(attachment.fileName ? { fileName: attachment.fileName } : {}),
+      byteLength: bytes.length,
+    };
+  }
+
+  if (attachment.kind === 'pdf') {
+    const dataUrl = attachment.pdfDataUrl ?? '';
+    const match = dataUrl.length <= MAX_PDF_DATA_URL_LENGTH
+      ? /^data:application\/pdf;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(dataUrl)
+      : null;
+    if (!match) {
+      throw new AIApiError(400, 'INVALID_REQUEST', 'Choose a PDF document under 4 MB.');
+    }
+    const bytes = Buffer.from(match[1], 'base64');
+    if (
+      bytes.length < 1 ||
+      bytes.length > MAX_PDF_BYTES ||
+      bytes.toString('base64') !== match[1] ||
+      bytes.subarray(0, 5).toString('ascii') !== '%PDF-'
+    ) {
+      throw new AIApiError(400, 'INVALID_REQUEST', 'Choose a PDF document under 4 MB.');
+    }
+    return {
+      kind: 'pdf',
       ...(attachment.fileName ? { fileName: attachment.fileName } : {}),
       byteLength: bytes.length,
     };
@@ -113,6 +147,51 @@ function errorResponse(cause: unknown, unavailableMessage: string) {
   return res;
 }
 
+function isMissingRpcError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return err.code === 'PGRST202' || /function .* does not exist|Could not find the function/i.test(err.message ?? '');
+}
+
+async function checkChatQuota(
+  db: SupabaseClient,
+  organizationId: string,
+  ownerId: string,
+): Promise<{ allowed: boolean; reason?: string }> {
+  const { data, error } = await db.rpc('check_ai_usage_quota', {
+    p_bucket: 'chat',
+    p_hourly_limit: MAX_CHAT_TURNS_PER_HOUR,
+  });
+
+  if (error && !isMissingRpcError(error)) {
+    throw new AIApiError(503, 'AI_UNAVAILABLE', 'Could not verify assistant usage limits right now.');
+  }
+
+  if (!error && data && typeof data === 'object' && 'allowed' in data) {
+    const quota = data as { allowed?: boolean; reason?: string | null };
+    return {
+      allowed: quota.allowed !== false,
+      ...(quota.reason ? { reason: quota.reason } : {}),
+    };
+  }
+
+  const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString();
+  const { data: recentRows, count, error: rateErr } = await db
+    .from('ai_agent_runs')
+    .select('id')
+    .eq('organization_id', organizationId)
+    .eq('user_id', ownerId)
+    .neq('intent', 'transcribe')
+    .gte('created_at', oneHourAgo)
+    .limit(MAX_CHAT_TURNS_PER_HOUR);
+
+  if (rateErr) {
+    throw new AIApiError(503, 'AI_UNAVAILABLE', 'Could not verify assistant usage limits right now.');
+  }
+
+  const used = recentRows?.length ?? count ?? 0;
+  return { allowed: used < MAX_CHAT_TURNS_PER_HOUR };
+}
+
 export async function POST(request: Request) {
   try {
     if (!sameRequestOrigin(request)) {
@@ -121,56 +200,53 @@ export async function POST(request: Request) {
     const { db, org, profile } = await apiContext(['business_owner']);
     assertExpectedAccount(request, profile);
 
-    const { data: sub, error: subErr } = await db.rpc('verify_business_subscription');
-    if (subErr) {
-      throw new AIApiError(503, 'AI_UNAVAILABLE', 'Assistant service is unavailable right now.');
-    }
-    if (!sub || !hasAIEntitlement(sub)) {
-      throw new AIApiError(403, 'AI_ENTITLEMENT_REQUIRED', 'AI requires an active introductory period or Growth plan and above.');
-    }
-
     const body = chatRequestSchema.parse(await request.json());
 
     // Attachment validation BEFORE any DB writes or model calls
     const attachmentInfo = body.attachment ? validateAndMeasureAttachment(body.attachment) : null;
 
-    // Conversation ownership verification BEFORE any DB writes or model calls
     let conversationId = body.conversationId;
-    if (conversationId) {
-      const { data: ownedConv, error: convErr } = await db
-        .from('ai_conversations')
-        .select('id')
-        .eq('id', conversationId)
-        .eq('organization_id', org)
-        .eq('user_id', profile.id)
-        .maybeSingle();
 
-      if (convErr) {
+    // Parallelize subscription, conversation ownership, and quota checks
+    const [subRes, convRes, quotaRes] = await Promise.all([
+      db.rpc('verify_business_subscription'),
+      conversationId
+        ? db
+            .from('ai_conversations')
+            .select('id')
+            .eq('id', conversationId)
+            .eq('organization_id', org)
+            .eq('user_id', profile.id)
+            .maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+      checkChatQuota(db, org, profile.id),
+    ]);
+
+    if (subRes.error) {
+      throw new AIApiError(503, 'AI_UNAVAILABLE', 'Assistant service is unavailable right now.');
+    }
+    if (!subRes.data || !hasAIEntitlement(subRes.data)) {
+      throw new AIApiError(403, 'AI_ENTITLEMENT_REQUIRED', 'AI requires an active introductory period or Growth plan and above.');
+    }
+
+    if (conversationId) {
+      if (convRes.error) {
         throw new AIApiError(503, 'AI_UNAVAILABLE', 'Could not verify conversation right now.');
       }
-      if (!ownedConv) {
+      if (!convRes.data) {
         throw new AIApiError(404, 'CONVERSATION_NOT_FOUND', 'Conversation not found.');
       }
     }
 
-    // Hourly agent turn rate limit (40/hr per org+owner, excluding transcribe runs)
-    const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString();
-    const { count: recentRuns, error: rateErr } = await db
-      .from('ai_agent_runs')
-      .select('id', { count: 'exact', head: true })
-      .eq('organization_id', org)
-      .eq('user_id', profile.id)
-      .neq('intent', 'transcribe')
-      .gte('created_at', oneHourAgo);
+    const resolvedModel = body.speedMode === 'deep'
+      ? process.env.GEMINI_DEEP_MODEL?.trim() || DEEP_GEMINI_MODEL
+      : process.env.GEMINI_FAST_MODEL?.trim() || process.env.GEMINI_MODEL?.trim() || FAST_GEMINI_MODEL;
 
-    if (rateErr) {
-      throw new AIApiError(503, 'AI_UNAVAILABLE', 'Could not verify assistant usage limits right now.');
-    }
-    if ((recentRuns ?? 0) >= MAX_CHAT_TURNS_PER_HOUR) {
+    if (!quotaRes.allowed) {
       await db.rpc('record_ai_agent_run', {
         p_conversation_id: conversationId ?? null,
         p_provider: process.env.AI_PROVIDER?.trim() === 'gemini' ? 'gemini' : 'mock',
-        p_model: process.env.GEMINI_MODEL?.trim() || 'mock',
+        p_model: resolvedModel,
         p_intent: 'chat',
         p_step_count: 0,
         p_tools_called: [],
@@ -178,7 +254,11 @@ export async function POST(request: Request) {
         p_outcome: 'rate_limited',
         p_error_code: 'RATE_LIMITED',
       });
-      throw new AIApiError(429, 'RATE_LIMITED', 'Hourly assistant limit reached (40 messages/hour). Try again shortly.');
+      throw new AIApiError(
+        429,
+        'RATE_LIMITED',
+        quotaRes.reason || 'Hourly assistant limit reached (40 messages/hour). Try again shortly.',
+      );
     }
 
     let provider;
@@ -208,6 +288,8 @@ export async function POST(request: Request) {
     }
 
     // Persist user message with ZERO raw media (only attachment metadata)
+    // and track its exact ID so loadWorkingMemory() never duplicates the current user turn.
+    const userMessageId = randomUUID();
     const userPayload: Record<string, unknown> = attachmentInfo
       ? {
           attachmentMeta: {
@@ -219,6 +301,7 @@ export async function POST(request: Request) {
       : {};
 
     const { error: userMsgErr } = await db.from('ai_messages').insert({
+      id: userMessageId,
       conversation_id: conversationId,
       organization_id: org,
       user_id: profile.id,
@@ -232,7 +315,7 @@ export async function POST(request: Request) {
     }
 
     const assistantMessageId = randomUUID();
-    const modelName = provider.stub ? 'mock' : process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
+    const modelName = provider.stub ? 'mock' : resolvedModel;
     const providerName: 'gemini' | 'mock' = provider.name === 'gemini' ? 'gemini' : 'mock';
 
     const harnessAttachment = attachmentInfo && body.attachment
@@ -240,6 +323,7 @@ export async function POST(request: Request) {
           kind: attachmentInfo.kind,
           ...(attachmentInfo.scrubbedText !== undefined ? { text: attachmentInfo.scrubbedText } : {}),
           ...(body.attachment.imageDataUrl ? { imageDataUrl: body.attachment.imageDataUrl } : {}),
+          ...(body.attachment.pdfDataUrl ? { pdfDataUrl: body.attachment.pdfDataUrl } : {}),
           ...(attachmentInfo.fileName ? { fileName: attachmentInfo.fileName } : {}),
         }
       : undefined;
@@ -249,6 +333,8 @@ export async function POST(request: Request) {
         intent: result.intent,
         activeCanvas: result.activeCanvas,
         steps: result.steps,
+        speedMode: body.speedMode,
+        ...(result.aborted ? { aborted: true } : {}),
         ...(result.createdStockJob
           ? { createdStockJob: { jobId: result.createdStockJob.jobId, rowCount: result.createdStockJob.rows.length } }
           : {}),
@@ -256,6 +342,7 @@ export async function POST(request: Request) {
         ...(result.inventoryOperation
           ? { inventoryOperationId: result.inventoryOperation.operationId, inventoryOperation: result.inventoryOperation }
           : {}),
+        ...(result.marketPrices ? { marketPrices: result.marketPrices } : {}),
       };
 
       const nowIso = new Date().toISOString();
@@ -287,10 +374,24 @@ export async function POST(request: Request) {
 
     if (wantsNdjson) {
       const encoder = new TextEncoder();
+      const abortController = new AbortController();
+      const forwardAbort = () => abortController.abort();
+      if (request.signal.aborted) {
+        abortController.abort();
+      } else {
+        request.signal.addEventListener('abort', forwardAbort, { once: true });
+      }
+
+      let streamClosed = false;
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
-          const emitLine = (obj: unknown) => {
-            controller.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+          const emitLine = (obj: ChatStreamEvent) => {
+            if (streamClosed) return;
+            try {
+              controller.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+            } catch {
+              streamClosed = true;
+            }
           };
           try {
             const result = await runAgentTurn({
@@ -308,14 +409,32 @@ export async function POST(request: Request) {
               activeCanvas: body.activeCanvas,
               openStockDraft: body.openStockDraftSummary,
               pageContext: body.pageContext,
+              excludeMessageId: userMessageId,
+              speedMode: body.speedMode,
+              abortSignal: abortController.signal,
+              liveHaulSegment: body.liveHaulSegment,
+              marketPriceLookup: body.marketPriceLookup,
               attachment: harnessAttachment,
               assistantMessageId,
               onStep: (step: AgentStepEvent) => {
                 emitLine({ type: 'step', step });
               },
+              onTextDelta: (text: string) => {
+                emitLine({ type: 'delta', text });
+              },
+              onStagingRows: ev => {
+                emitLine({ type: 'staging_rows', ...ev });
+              },
             });
-            await persistAssistantResult(result);
-            emitLine({ type: 'final', data: result });
+            if (result.aborted) {
+              if (result.reply.trim()) {
+                await persistAssistantResult(result);
+              }
+              emitLine({ type: 'aborted', partialReply: result.reply, conversationId });
+            } else {
+              await persistAssistantResult(result);
+              emitLine({ type: 'final', data: result });
+            }
           } catch (err) {
             const errRes = errorResponse(err, 'Assistant could not finish this message right now.');
             const payload = await errRes.json().catch(() => ({
@@ -324,8 +443,20 @@ export async function POST(request: Request) {
             }));
             emitLine({ type: 'error', code: payload.code, error: payload.error });
           } finally {
-            controller.close();
+            request.signal.removeEventListener('abort', forwardAbort);
+            if (!streamClosed) {
+              streamClosed = true;
+              try {
+                controller.close();
+              } catch {
+                // Already closed
+              }
+            }
           }
+        },
+        cancel() {
+          streamClosed = true;
+          abortController.abort();
         },
       });
 
@@ -353,11 +484,18 @@ export async function POST(request: Request) {
       activeCanvas: body.activeCanvas,
       openStockDraft: body.openStockDraftSummary,
       pageContext: body.pageContext,
+      excludeMessageId: userMessageId,
+      speedMode: body.speedMode,
+      abortSignal: request.signal,
+      liveHaulSegment: body.liveHaulSegment,
+      marketPriceLookup: body.marketPriceLookup,
       attachment: harnessAttachment,
       assistantMessageId,
     });
 
-    await persistAssistantResult(result);
+    if (!result.aborted || result.reply.trim()) {
+      await persistAssistantResult(result);
+    }
     return Response.json(result, { headers: NO_STORE });
   } catch (cause) {
     return errorResponse(cause, 'Assistant could not process this message right now.');

@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-import { DEFAULT_GEMINI_MODEL, GeminiProvider } from '../gemini';
+import {
+  DEEP_GEMINI_MODEL,
+  DEFAULT_GEMINI_MODEL,
+  FAST_GEMINI_MODEL,
+  GeminiProvider,
+  TRANSCRIBE_GEMINI_MODEL,
+} from '../gemini';
+import { MockAIProvider } from '../mock';
 import { getAIProvider } from '../provider';
 
 const apiKey = 'synthetic-gemini-key';
@@ -169,4 +176,84 @@ it('handles a deadline without retrying the provider request', async () => {
   vi.stubGlobal('fetch', fetcher);
   await expect(new GeminiProvider(apiKey).mapInventory('Rice')).rejects.toThrow('too long');
   expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it('routes Fast/Deep models with thinking_level low and falls back from transcribe model on 400/5xx', async () => {
+  expect(DEFAULT_GEMINI_MODEL).toBe(FAST_GEMINI_MODEL);
+
+  const sseBody = new ReadableStream({
+    start(controller) {
+      const enc = new TextEncoder();
+      controller.enqueue(enc.encode('data: {"event_type":"content.delta","delta":{"type":"text","text":"Hello "}}\n\n'));
+      controller.enqueue(enc.encode('data: {"event_type":"content.delta","delta":{"type":"text","text":"Owner"}}\n\n'));
+      controller.enqueue(enc.encode('data: {"event_type":"interaction.completed","interaction":{"status":"completed","steps":[{"type":"thought","signature":"sig-1"},{"type":"model_output","content":[{"type":"text","text":"Hello Owner"}]}],"usage":{"total_input_tokens":50,"total_output_tokens":10,"total_thought_tokens":2}}}\n\n'));
+      controller.close();
+    },
+  });
+
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
+    new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+  );
+  vi.stubGlobal('fetch', fetcher);
+
+  const deltas: string[] = [];
+  const stepRes = await new GeminiProvider(apiKey).runToolStep({
+    systemInstruction: 'sys',
+    messages: [{ role: 'user', parts: [{ type: 'text', text: 'Hi' }] }],
+    tools: [],
+    maxOutputTokens: 500,
+    speedMode: 'deep',
+    onTextDelta: chunk => deltas.push(chunk),
+  });
+
+  expect(fetcher.mock.calls[0][0]).toBe('https://generativelanguage.googleapis.com/v1beta/interactions?alt=sse');
+  const reqBody = JSON.parse(String(fetcher.mock.calls[0][1]?.body));
+  expect(reqBody.model).toBe(DEEP_GEMINI_MODEL);
+  expect(reqBody.stream).toBe(true);
+  expect(reqBody.generation_config.thinking_level).toBe('low');
+  expect(deltas).toEqual(['Hello ', 'Owner']);
+  expect(stepRes).toMatchObject({ kind: 'final', reply: 'Hello Owner', usage: { inputTokens: 50, outputTokens: 10, thoughtTokens: 2 } });
+
+  // Transcribe omits thinking_level and falls back to Fast model if primary transcribe model returns 400
+  const transcribeFetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response('bad request', { status: 400 }))
+    .mockResolvedValueOnce(completed({ transcript: 'Add 5 bags Rice', detectedLanguage: 'en' }));
+  vi.stubGlobal('fetch', transcribeFetcher);
+
+  const tr = await new GeminiProvider(apiKey).transcribeAudio({
+    bytes: new Uint8Array([1, 2, 3, 4]),
+    mimeType: 'audio/wav',
+    languageHint: 'en',
+  });
+
+  const firstBody = JSON.parse(String(transcribeFetcher.mock.calls[0][1]?.body));
+  const secondBody = JSON.parse(String(transcribeFetcher.mock.calls[1][1]?.body));
+  expect(firstBody.model).toBe(TRANSCRIBE_GEMINI_MODEL);
+  expect(firstBody.generation_config).not.toHaveProperty('thinking_level');
+  expect(secondBody.model).toBe(FAST_GEMINI_MODEL);
+  expect(tr).toMatchObject({ transcript: 'Add 5 bags Rice', detectedLanguage: 'en', model: FAST_GEMINI_MODEL });
+});
+
+it('validates PDF magic bytes and size in mapInventoryPdf and supports MockAIProvider parity', async () => {
+  const fetcher = mockResponse(completed({ rows: [row] }));
+  const validPdfB64 = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n').toString('base64');
+  const rows = await new GeminiProvider(apiKey).mapInventoryPdf(`data:application/pdf;base64,${validPdfB64}`);
+  expect(rows).toHaveLength(1);
+  const reqBody = JSON.parse(String(fetcher.mock.calls[0][1]?.body));
+  expect(reqBody.input).toContainEqual({ type: 'document', mime_type: 'application/pdf', data: validPdfB64 });
+
+  await expect(new GeminiProvider(apiKey).mapInventoryPdf('data:application/pdf;base64,YWJj')).rejects.toThrow('PDF');
+
+  const mockProvider = new MockAIProvider();
+  expect(await mockProvider.mapInventoryPdf(`data:application/pdf;base64,${validPdfB64}`)).toHaveLength(1);
+  const mockChunks: string[] = [];
+  await mockProvider.runToolStep({
+    systemInstruction: 'sys',
+    messages: [],
+    tools: [],
+    maxOutputTokens: 100,
+    speedMode: 'fast',
+    onTextDelta: c => mockChunks.push(c),
+  });
+  expect(mockChunks.join('')).toContain('Mock (fast)');
 });

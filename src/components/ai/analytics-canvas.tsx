@@ -5,9 +5,11 @@ import Link from 'next/link';
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRightLeft,
   ArrowUp,
   ArrowUpRight,
-  PackagePlus,
+  ClipboardList,
+  Clock,
   RefreshCw,
   WifiOff,
 } from 'lucide-react';
@@ -168,6 +170,7 @@ export function AnalyticsCanvas({
     error: string | null;
   } | null>(null);
   const [refreshNonce, setRefreshNonce] = React.useState(0);
+  const [restockChecklistOverride, setRestockChecklistOverride] = React.useState<boolean | null>(null);
 
   const hasValidCustomRange =
     filterState.preset !== 'custom' ||
@@ -255,6 +258,48 @@ export function AnalyticsCanvas({
   const loading = shouldFetch;
 
   const activeTab = filterState.activeTab ?? 'top';
+  const hasTransferSuggestions = (data?.transferSuggestions?.length ?? 0) > 0;
+  const showRestockChecklist = restockChecklistOverride ?? hasTransferSuggestions;
+
+  const hasExpensesData = Boolean(
+    data &&
+      (data.kpis.totalExpenses !== undefined ||
+        data.kpis.netOperatingProfit !== undefined ||
+        (data.expensesByCategory && data.expensesByCategory.length > 0)),
+  );
+  const netOperatingProfitValue =
+    data?.kpis.netOperatingProfit !== undefined
+      ? data.kpis.netOperatingProfit
+      : data?.kpis.grossProfit !== null && data?.kpis.grossProfit !== undefined
+        ? data.kpis.grossProfit - (data.kpis.totalExpenses ?? 0)
+        : null;
+  const hasCollectedBreakdown = Boolean(
+    data &&
+      (data.kpis.cashCollected !== undefined ||
+        data.kpis.transferCollected !== undefined ||
+        data.kpis.posTerminalCollected !== undefined),
+  );
+
+  const transferCoveredByKey = React.useMemo(() => {
+    const map = new Map<string, number>();
+    for (const suggestion of data?.transferSuggestions ?? []) {
+      const key = `${suggestion.productId}:${suggestion.toWarehouseId}`;
+      map.set(key, (map.get(key) ?? 0) + suggestion.suggestedTransferQty);
+    }
+    return map;
+  }, [data?.transferSuggestions]);
+
+  const remainingRestockItems = React.useMemo(() => {
+    return (data?.lowStockItems ?? [])
+      .map((item) => {
+        const key = `${item.productId}:${item.warehouseId}`;
+        const needed = computeSuggestedRestockQty(item);
+        const coveredByTransfer = transferCoveredByKey.get(key) ?? 0;
+        const remainingQty = Math.max(0, needed - coveredByTransfer);
+        return { item, needed, coveredByTransfer, remainingQty };
+      })
+      .filter((entry) => entry.remainingQty > 0);
+  }, [data?.lowStockItems, transferCoveredByKey]);
 
   const handlePresetSelect = (preset: AnalyticsPreset) => {
     if (preset === 'custom') {
@@ -308,9 +353,20 @@ export function AnalyticsCanvas({
       <div className="flex flex-col gap-3 rounded-xl border border-[var(--c-border)] bg-[var(--c-surface)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-semibold tracking-tight text-[var(--c-text)]">
-              Sales &amp; Stock Analytics
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold tracking-tight text-[var(--c-text)]">
+                Sales &amp; Stock Analytics
+              </h2>
+              {data && (
+                <span
+                  data-testid="timezone-badge"
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--c-border)] bg-[var(--c-surfaceAlt)] px-2 py-0.5 text-[11px] font-medium text-[var(--c-textMuted)]"
+                >
+                  <Clock className="h-3 w-3" aria-hidden="true" />
+                  {data.timezone ?? 'Africa/Lagos'}
+                </span>
+              )}
+            </div>
             {data && (
               <p className="text-xs text-[var(--c-textMuted)]">
                 {data.period.label} ({data.period.from} to {data.period.to})
@@ -526,11 +582,107 @@ export function AnalyticsCanvas({
                   : 'At or below minimum stock level'}
               </span>
             </div>
+
+            {hasExpensesData && (
+              <div
+                data-testid="net-operating-profit-card"
+                className="flex flex-col gap-1.5 rounded-xl border border-[var(--c-border)] bg-[var(--c-surface)] p-4 sm:col-span-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[var(--c-textMuted)]">
+                    Net Operating Profit (After Shop Expenses)
+                  </span>
+                  <span className="tt-tabular text-xs text-[var(--c-textMuted)]">
+                    {data.kpis.expenseCount !== undefined
+                      ? `${data.kpis.expenseCount.toLocaleString()} shop expense${data.kpis.expenseCount === 1 ? '' : 's'}`
+                      : 'Shop expenses'}
+                    : {formatCurrency(data.kpis.totalExpenses ?? 0)}
+                  </span>
+                </div>
+                <span
+                  className={cn(
+                    'tt-tabular text-xl font-bold',
+                    netOperatingProfitValue !== null && netOperatingProfitValue < 0
+                      ? 'text-[var(--c-danger-ink)]'
+                      : 'text-[var(--c-text)]',
+                  )}
+                >
+                  {netOperatingProfitValue !== null
+                    ? formatCurrency(netOperatingProfitValue)
+                    : 'Cost missing'}
+                </span>
+                <span className="tt-tabular text-xs text-[var(--c-textMuted)]">
+                  {data.kpis.grossProfit !== null
+                    ? `Gross profit ${formatCurrency(data.kpis.grossProfit)} minus ${formatCurrency(data.kpis.totalExpenses ?? 0)} shop expenses`
+                    : 'Add buying costs to calculate net operating profit after expenses'}
+                </span>
+              </div>
+            )}
           </div>
 
+          {hasExpensesData && ((data.expensesByCategory?.length ?? 0) > 0 || (data.kpis.totalExpenses ?? 0) > 0) && (
+            <div
+              data-testid="shop-expenses-card"
+              className="flex flex-col gap-3 rounded-xl border border-[var(--c-border)] bg-[var(--c-surface)] p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-[var(--c-text)]">Shop Expenses</h3>
+                  <p className="tt-tabular text-xs text-[var(--c-textMuted)]">
+                    Total {formatCurrency(data.kpis.totalExpenses ?? 0)} in period
+                  </p>
+                </div>
+                <Link
+                  href="/shop-expenses"
+                  className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-[var(--c-border)] bg-[var(--c-surfaceAlt)] px-3 text-xs font-medium text-[var(--c-text)] hover:border-[var(--c-borderStrong)]"
+                >
+                  Open expenses
+                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </Link>
+              </div>
+              {data.expensesByCategory && data.expensesByCategory.length > 0 ? (
+                <ul className="divide-y divide-[var(--c-border)]">
+                  {data.expensesByCategory.map((expense) => {
+                    const totalExp = data.kpis.totalExpenses ?? 0;
+                    const share = totalExp > 0 ? Math.min(100, Math.round((expense.amount / totalExp) * 100)) : 0;
+                    return (
+                      <li key={expense.category} className="flex items-center justify-between gap-3 py-2 text-sm">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-medium text-[var(--c-text)]">
+                              {expense.category}
+                            </span>
+                            <span className="tt-tabular shrink-0 font-semibold text-[var(--c-text)]">
+                              {formatCurrency(expense.amount)}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center gap-2">
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--c-surfaceAlt)]">
+                              <div
+                                className="h-full rounded-full bg-[var(--c-chart2)]"
+                                style={{ width: `${share}%` }}
+                              />
+                            </div>
+                            <span className="tt-tabular shrink-0 text-xs text-[var(--c-textMuted)]">
+                              {expense.count} {expense.count === 1 ? 'entry' : 'entries'}
+                            </span>
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="text-xs text-[var(--c-textMuted)]">
+                  No shop expenses recorded in this period.
+                </p>
+              )}
+            </div>
+          )}
+
           {/* Charts */}
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-            <div className="flex flex-col gap-3 rounded-xl border border-[var(--c-border)] bg-[var(--c-surface)] p-4 lg:col-span-2">
+          <div className="grid grid-cols-1 gap-4 2xl:grid-cols-3">
+            <div className="flex flex-col gap-3 rounded-xl border border-[var(--c-border)] bg-[var(--c-surface)] p-4 2xl:col-span-2">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-[var(--c-text)]">Sales Trend</h3>
                 <span className="text-xs text-[var(--c-textMuted)]">
@@ -660,13 +812,47 @@ export function AnalyticsCanvas({
                   </ResponsiveContainer>
                 </div>
               )}
+
+              {hasCollectedBreakdown && (
+                <dl
+                  data-testid="collected-channel-breakdown"
+                  className="grid grid-cols-1 gap-1.5 border-t border-[var(--c-border)] pt-2.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-[var(--c-textMuted)]">Cash collected</dt>
+                    <dd className="tt-tabular font-semibold text-[var(--c-text)]">
+                      {formatCurrency(data.kpis.cashCollected ?? 0)}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-[var(--c-textMuted)]">Bank transfer collected</dt>
+                    <dd className="tt-tabular font-semibold text-[var(--c-text)]">
+                      {formatCurrency(data.kpis.transferCollected ?? 0)}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-[var(--c-textMuted)]">POS terminal collected</dt>
+                    <dd className="tt-tabular font-semibold text-[var(--c-text)]">
+                      {formatCurrency(data.kpis.posTerminalCollected ?? 0)}
+                    </dd>
+                  </div>
+                  {(data.kpis.splitUnallocated ?? 0) > 0 && (
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-[var(--c-textMuted)]">Split (unallocated)</dt>
+                      <dd className="tt-tabular font-semibold text-[var(--c-warn-ink)]">
+                        {formatCurrency(data.kpis.splitUnallocated!)}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+              )}
             </div>
           </div>
 
           {/* Product & Stock Tabs */}
           <div className="flex flex-col gap-3 rounded-xl border border-[var(--c-border)] bg-[var(--c-surface)] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--c-border)] pb-2">
-              <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Product performance">
+              <div className="flex flex-nowrap items-center gap-1 overflow-x-auto" role="tablist" aria-label="Product performance">
                 {[
                   { id: 'top' as const, label: `Top Sellers (${data.topProducts.length})` },
                   { id: 'slow' as const, label: `Slow / Dead Stock (${data.slowProducts.length})` },
@@ -681,7 +867,7 @@ export function AnalyticsCanvas({
                       aria-selected={isActive}
                       onClick={() => handleTabSelect(tab.id)}
                       className={cn(
-                        'min-h-11 rounded-lg px-3 text-sm font-medium transition-colors',
+                        'min-h-11 shrink-0 whitespace-nowrap rounded-lg px-3 text-sm font-medium transition-colors',
                         isActive
                           ? 'bg-[var(--c-surfaceAlt)] text-[var(--c-primary)] font-semibold'
                           : 'text-[var(--c-textMuted)] hover:text-[var(--c-text)]',
@@ -696,23 +882,14 @@ export function AnalyticsCanvas({
               {activeTab === 'low_stock' && data.lowStockItems.length > 0 && (
                 <Button
                   type="button"
-                  variant="default"
+                  variant={showRestockChecklist ? 'outline' : 'default'}
                   size="sm"
-                  onClick={() =>
-                    onDraftRestock(
-                      data.lowStockItems.map((item) => ({
-                        productId: item.productId,
-                        name: item.name,
-                        sku: item.sku,
-                        warehouseId: item.warehouseId,
-                        suggestedQty: computeSuggestedRestockQty(item),
-                      })),
-                    )
-                  }
+                  aria-expanded={showRestockChecklist}
+                  onClick={() => setRestockChecklistOverride(!showRestockChecklist)}
                   className="min-h-11 px-3"
                 >
-                  <PackagePlus className="h-4 w-4" aria-hidden="true" />
-                  Draft restock all
+                  <ClipboardList className="h-4 w-4" aria-hidden="true" />
+                  {showRestockChecklist ? 'Hide restock checklist' : 'Restock checklist'}
                 </Button>
               )}
             </div>
@@ -808,7 +985,124 @@ export function AnalyticsCanvas({
             )}
 
             {activeTab === 'low_stock' && (
-              <div role="tabpanel" aria-label="Low Stock and Days Left" className="overflow-x-auto">
+              <div role="tabpanel" aria-label="Low Stock and Days Left" className="space-y-4 overflow-x-auto">
+                {showRestockChecklist && data.lowStockItems.length > 0 && (
+                  <div
+                    data-testid="transfer-first-checklist"
+                    className="space-y-3 rounded-xl border border-[var(--c-border)] bg-[var(--c-surfaceAlt)] p-3.5 text-sm"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="font-semibold text-[var(--c-text)]">
+                          Transfer-First Restock Checklist
+                        </h3>
+                        <p className="text-xs text-[var(--c-textMuted)]">
+                          Move surplus stock between warehouses before buying new stock. Unreceived items are never marked as received here.
+                        </p>
+                      </div>
+                    </div>
+
+                    {data.transferSuggestions && data.transferSuggestions.length > 0 && (
+                      <div className="space-y-2 rounded-lg border border-[var(--c-border)] bg-[var(--c-surface)] p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--c-primary)]">
+                            <ArrowRightLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                            Step 1 — Transfer surplus from another warehouse first
+                          </span>
+                          <Link
+                            href="/transfers"
+                            className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-[var(--c-border)] bg-[var(--c-surfaceAlt)] px-3 text-xs font-medium text-[var(--c-text)] hover:border-[var(--c-borderStrong)]"
+                          >
+                            Open transfers
+                            <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          </Link>
+                        </div>
+                        <ul className="divide-y divide-[var(--c-border)] text-xs">
+                          {data.transferSuggestions.map((suggestion) => (
+                            <li
+                              key={`${suggestion.productId}:${suggestion.fromWarehouseId}:${suggestion.toWarehouseId}`}
+                              className="flex flex-wrap items-center justify-between gap-2 py-2"
+                            >
+                              <div>
+                                <span className="font-medium text-[var(--c-text)]">
+                                  Transfer from {suggestion.fromWarehouseName} first
+                                </span>
+                                <span className="block text-[var(--c-textMuted)]">
+                                  {suggestion.productName} ({suggestion.sku}) → {suggestion.toWarehouseName}
+                                </span>
+                              </div>
+                              <div className="tt-tabular text-right">
+                                <strong className="block text-[var(--c-text)]">
+                                  {suggestion.suggestedTransferQty} units
+                                </strong>
+                                <span className="text-[var(--c-textMuted)]">
+                                  {suggestion.availableSurplus} surplus available
+                                </span>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {remainingRestockItems.length > 0 && (
+                      <div className="space-y-2 rounded-lg border border-[var(--c-border)] bg-[var(--c-surface)] p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[var(--c-text)]">
+                            {data.transferSuggestions && data.transferSuggestions.length > 0
+                              ? 'Step 2 — Remaining items to purchase / order'
+                              : 'Items to purchase / order (not yet received)'}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Link
+                              href="/purchase-orders"
+                              className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-[var(--c-border)] bg-[var(--c-surfaceAlt)] px-3 text-xs font-medium text-[var(--c-text)] hover:border-[var(--c-borderStrong)]"
+                            >
+                              Open purchase orders
+                              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                            </Link>
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() =>
+                                onDraftRestock(
+                                  remainingRestockItems.map(({ item, remainingQty }) => ({
+                                    productId: item.productId,
+                                    name: item.name,
+                                    sku: item.sku,
+                                    warehouseId: item.warehouseId,
+                                    suggestedQty: remainingQty,
+                                  })),
+                                )
+                              }
+                              className="min-h-11 px-3"
+                            >
+                              Plan restock order in chat
+                            </Button>
+                          </div>
+                        </div>
+                        <ul className="divide-y divide-[var(--c-border)] text-xs">
+                          {remainingRestockItems.map(({ item, remainingQty, coveredByTransfer }) => (
+                            <li
+                              key={`${item.productId}:${item.warehouseId}`}
+                              className="flex flex-wrap items-center justify-between gap-2 py-1.5"
+                            >
+                              <span className="text-[var(--c-text)]">
+                                {item.name} ({item.warehouseName})
+                                {coveredByTransfer > 0
+                                  ? ` · ${coveredByTransfer} covered by transfer`
+                                  : ''}
+                              </span>
+                              <span className="tt-tabular font-medium text-[var(--c-text)]">
+                                Order {remainingQty} units
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {data.lowStockItems.length === 0 ? (
                   <p className="py-6 text-center text-sm text-[var(--c-textMuted)]">
                     No products are below their minimum stock level.

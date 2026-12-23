@@ -265,7 +265,6 @@ export function simulateMathAndMargin(rawInput: MathAndMarginInput): MathAndMarg
     if (input.proposedSellingPrice > 0) {
       result.grossMarginPercent = round2((profitPerUnit / input.proposedSellingPrice) * 100);
     } else {
-      result.grossMarginPercent = null as unknown as undefined;
       warnings.push('Selling price is zero; gross margin percentage is undefined.');
     }
 

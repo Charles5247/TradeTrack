@@ -32,9 +32,31 @@ export function registerServiceWorker(
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
     return () => {};
   }
-  // Skip in local dev by default to avoid stale-cache confusion while
-  // iterating — PWA behavior is meant to be verified in production builds.
-  if (process.env.NODE_ENV !== 'production') return () => {};
+  // Skip in local dev by default and actively unregister any stale production
+  // service worker on localhost so switching from `next start` to `next dev`
+  // never causes ChunkLoadError or /login refresh loops.
+  if (process.env.NODE_ENV !== 'production') {
+    const sw = navigator.serviceWorker as Partial<ServiceWorkerContainer>;
+    if (typeof sw.getRegistrations === 'function') {
+      void sw
+        .getRegistrations()
+        .then((registrations) => Promise.all(registrations.map((reg) => reg.unregister())))
+        .catch(() => {});
+    }
+    if (typeof window.caches?.keys === 'function') {
+      void window.caches
+        .keys()
+        .then((keys) =>
+          Promise.all(
+            keys
+              .filter((key) => key.startsWith('TracKasuwa-'))
+              .map((key) => window.caches.delete(key)),
+          ),
+        )
+        .catch(() => {});
+    }
+    return () => {};
+  }
 
   const serviceWorker: ServiceWorkerContainerHandle = navigator.serviceWorker;
   let disposed = false;
@@ -148,12 +170,11 @@ export function registerServiceWorker(
   };
 
   const onLoad = () => void checkForUpdate();
-  let updateCheckTimer: number | undefined;
   serviceWorker.addEventListener('controllerchange', onControllerChange);
   window.addEventListener('focus', checkForUpdate);
   document.addEventListener('visibilitychange', checkForUpdate);
   window.addEventListener('online', checkForUpdate);
-  updateCheckTimer = window.setInterval(checkForUpdate, 60 * 60 * 1000);
+  const updateCheckTimer = window.setInterval(checkForUpdate, 60 * 60 * 1000);
   if (document.readyState === 'complete') {
     void checkForUpdate();
   } else {

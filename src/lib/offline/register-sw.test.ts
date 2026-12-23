@@ -56,3 +56,29 @@ it('notifies for a waiting deployment update and activates it only when requeste
   onUpdateAvailable.mock.calls[0][0]();
   expect(waitingWorker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
 });
+
+it('unregisters stale service workers and clears TracKasuwa caches in non-production dev', async () => {
+  vi.stubEnv('NODE_ENV', 'development');
+  const unregister = vi.fn().mockResolvedValue(true);
+  const register = vi.fn();
+  const getRegistrations = vi.fn().mockResolvedValue([{ unregister }]);
+  Object.defineProperty(navigator, 'serviceWorker', {
+    configurable: true,
+    value: Object.assign(new EventTarget(), {
+      controller: null,
+      register,
+      getRegistrations,
+    }),
+  });
+  const deleteCache = vi.fn().mockResolvedValue(true);
+  vi.stubGlobal('caches', {
+    keys: vi.fn().mockResolvedValue(['TracKasuwa-pages-v6', 'other-cache']),
+    delete: deleteCache,
+  });
+
+  cleanup = registerServiceWorker(vi.fn());
+  await vi.waitFor(() => expect(unregister).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(deleteCache).toHaveBeenCalledWith('TracKasuwa-pages-v6'));
+  expect(deleteCache).not.toHaveBeenCalledWith('other-cache');
+  expect(register).not.toHaveBeenCalled();
+});

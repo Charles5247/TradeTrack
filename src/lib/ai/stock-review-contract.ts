@@ -37,6 +37,7 @@ export const reviewActionSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('approve_selection'), job: id, selection_id: id, revision,
     review_digest: z.string().regex(/^[a-f0-9]{64}$/), confirm: z.literal(true) }).strict(),
   z.object({ action: z.literal('execute_reviewed'), job: id, approval_id: id, row_index: index }).strict(),
+  z.object({ action: z.literal('execute_reviewed_batch'), job: id, approval_id: id, row_indices: z.array(index).min(1).max(20) }).strict(),
   z.object({ action: z.literal('close_review'), job: id, expected_revision: revision.nullable() }).strict(),
 ]);
 export type StockReviewAction = z.infer<typeof reviewActionSchema>;
@@ -73,6 +74,11 @@ export const executionSchema = z.discriminatedUnion('status', [
     })).optional() }).strict(),
 ]);
 export type StockExecution = z.infer<typeof executionSchema>;
+
+export const batchExecutionSchema = z.object({
+  results: z.array(executionSchema),
+}).strict();
+export type StockBatchExecution = z.infer<typeof batchExecutionSchema>;
 
 export const sourceSchema = z.object({
   kind: z.enum(['text', 'csv', 'xlsx', 'image', 'audio', 'legacy']), hash: z.string().nullable(),

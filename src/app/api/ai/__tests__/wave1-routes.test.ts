@@ -200,9 +200,78 @@ describe('/api/ai/chat route', () => {
     expect(res.headers.get('content-type')).toContain('application/x-ndjson');
     const lines = (await res.text()).trim().split('\n').map(l => JSON.parse(l));
     expect(lines.some(l => l.type === 'step')).toBe(true);
+    expect(lines.some(l => l.type === 'staging_rows')).toBe(true);
+    expect(lines.some(l => l.type === 'delta')).toBe(true);
     expect(lines.at(-1)?.type).toBe('final');
     expect(JSON.stringify(insertedPayloads)).not.toContain(validPng);
     expect(JSON.stringify(insertedPayloads)).toContain('"attachmentMeta"');
+  });
+
+  it('excludes the newly inserted user message from working memory to prevent duplicate user turns and supports PDF + speedMode', async () => {
+    let insertedUserMsgId = '';
+    const runToolStep = vi.fn(async (input: { messages: Array<{ role: string; parts: Array<{ text?: string }> }>; speedMode?: string }) => {
+      // Must NOT duplicate the current user message in messages[]
+      const userMsgs = input.messages.filter(m => m.role === 'user');
+      expect(userMsgs).toHaveLength(2); // 1 prior user turn + 1 current user turn
+      expect(input.speedMode).toBe('deep');
+      return {
+        kind: 'final' as const,
+        reply: 'Done',
+        usage: { inputTokens: 10, outputTokens: 5, thoughtTokens: 0 },
+      };
+    });
+
+    mock.provider.mockReturnValue({
+      name: 'gemini',
+      stub: false,
+      mapInventory: async () => [],
+      insights: async () => [],
+      runToolStep,
+    });
+
+    mock.from.mockImplementation((table: string) => {
+      if (table === 'ai_messages') {
+        return makeChain({
+          insert: (row: { id?: string; role?: string }) => {
+            if (row.role === 'user' && row.id) insertedUserMsgId = row.id;
+            return makeChain();
+          },
+          then: (resolve: (v: { data: unknown[]; count: number; error: null }) => void) =>
+            resolve({
+              data: [
+                { id: insertedUserMsgId || 'missing', role: 'user', content: 'Current question', created_at: '2026-12-17T10:02:00Z' },
+                { id: 'prior-a', role: 'assistant', content: 'Prior answer', created_at: '2026-12-17T10:01:00Z' },
+                { id: 'prior-u', role: 'user', content: 'Prior question', created_at: '2026-12-17T10:00:00Z' },
+              ],
+              count: 3,
+              error: null,
+            }),
+        });
+      }
+      return makeChain();
+    });
+
+    const res = await chatPost(new Request('http://localhost/api/ai/chat', {
+      method: 'POST',
+      body: JSON.stringify({
+        conversationId: CONV_ID,
+        message: 'Current question',
+        speedMode: 'deep',
+      }),
+    }));
+    expect(res.status).toBe(200);
+    expect(runToolStep).toHaveBeenCalledTimes(1);
+
+    // Rejects invalid PDF attachment before DB writes
+    const badPdfRes = await chatPost(new Request('http://localhost/api/ai/chat', {
+      method: 'POST',
+      body: JSON.stringify({
+        message: 'Read PDF',
+        inputMode: 'file',
+        attachment: { kind: 'pdf', pdfDataUrl: 'data:application/pdf;base64,YWJj', fileName: 'bad.pdf' },
+      }),
+    }));
+    expect(badPdfRes.status).toBe(400);
   });
 });
 

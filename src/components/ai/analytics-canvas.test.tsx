@@ -198,4 +198,79 @@ describe('AnalyticsCanvas', () => {
       }),
     );
   });
+
+  it('renders Net Operating Profit, Shop Expenses, collected channel breakdown, Africa/Lagos badge, and Transfer-First Restock Checklist', async () => {
+    const onDraftRestock = vi.fn();
+    const enriched: BusinessAnalyticsResponse = {
+      ...SAMPLE_ANALYTICS,
+      timezone: 'Africa/Lagos',
+      kpis: {
+        ...SAMPLE_ANALYTICS.kpis,
+        totalExpenses: 12000,
+        expenseCount: 2,
+        netOperatingProfit: 20000,
+        cashCollected: 95000,
+        transferCollected: 50000,
+        posTerminalCollected: 25000,
+      },
+      expensesByCategory: [
+        { category: 'Fuel & Generator', amount: 8000, count: 1 },
+        { category: 'Shop Supplies', amount: 4000, count: 1 },
+      ],
+      transferSuggestions: [
+        {
+          productId: 'p-rice',
+          productName: 'Mama Gold Rice 50kg',
+          sku: 'RICE-50',
+          fromWarehouseId: '22222222-2222-4222-8222-222222222222',
+          fromWarehouseName: 'Annex',
+          toWarehouseId: '11111111-1111-4111-8111-111111111111',
+          toWarehouseName: 'Main Store',
+          availableSurplus: 10,
+          suggestedTransferQty: 5,
+        },
+      ],
+    };
+
+    await act(async () => {
+      root.render(
+        <AnalyticsCanvas
+          scope={SCOPE}
+          filterState={{ type: 'analytics', preset: '7d', warehouseId: 'all', activeTab: 'low_stock' }}
+          initialData={enriched}
+          isOnline={true}
+          onFilterChange={vi.fn()}
+          onDraftRestock={onDraftRestock}
+        />,
+      );
+    });
+
+    expect(host.querySelector('[data-testid="timezone-badge"]')?.textContent).toContain('Africa/Lagos');
+    expect(host.querySelector('[data-testid="net-operating-profit-card"]')?.textContent).toContain('₦20,000');
+    expect(host.querySelector('[data-testid="shop-expenses-card"]')?.textContent).toContain('Fuel & Generator');
+    expect(host.querySelector('[data-testid="collected-channel-breakdown"]')?.textContent).toContain('Bank transfer collected');
+    expect(host.querySelector('[data-testid="collected-channel-breakdown"]')?.textContent).toContain('₦50,000');
+
+    const checklist = host.querySelector('[data-testid="transfer-first-checklist"]');
+    expect(checklist?.textContent).toContain('Transfer from Annex first');
+    expect(checklist?.querySelector('a[href="/transfers"]')).not.toBeNull();
+    expect(checklist?.querySelector('a[href="/purchase-orders"]')).not.toBeNull();
+
+    const planBtn = Array.from(checklist!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Plan restock order in chat'),
+    );
+    expect(planBtn).toBeDefined();
+    await act(async () => {
+      planBtn!.click();
+    });
+    expect(onDraftRestock).toHaveBeenCalledWith([
+      {
+        productId: 'p-rice',
+        name: 'Mama Gold Rice 50kg',
+        sku: 'RICE-50',
+        warehouseId: '11111111-1111-4111-8111-111111111111',
+        suggestedQty: 2,
+      },
+    ]);
+  });
 });

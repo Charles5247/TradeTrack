@@ -307,12 +307,13 @@ it('marks invoice extraction as an invoice job and never applies stock', async (
 
 function aggregateRecords(invalidQuantity = false) {
   const records: Record<string, unknown[]> = {
-    products: [{ id: 'p1', name: 'Rice', cost_price: 100 }],
-    inventory: [{ id: 'i1', product_id: 'p1', quantity: invalidQuantity ? null : 10 }],
+    warehouses: [{ id: 'w1', name: 'Main Store', is_main: true }],
+    products: [{ id: 'p1', name: 'Rice', sku: 'RICE', cost_price: 100, status: 'active' }],
+    inventory: [{ id: 'i1', product_id: 'p1', warehouse_id: 'w1', quantity: invalidQuantity ? null : 10 }],
     sales: [
-      { id: 's1', total: 400, status: 'completed', created_at: new Date().toISOString(), cashier_id: 'cashier', sale_items: [{ product_id: 'p1', quantity: 2, unit_price: 200 }] },
-      { id: 's2', total: 300, status: 'completed', created_at: new Date().toISOString(), cashier_id: 'cashier', sale_items: [] },
-      { id: 's3', total: 50, status: 'cancelled', created_at: new Date().toISOString(), cashier_id: 'cashier', sale_items: [] },
+      { id: 's1', warehouse_id: 'w1', total: 400, amount_paid: 400, change_amount: 0, payment_method: 'cash', status: 'completed', created_at: new Date().toISOString(), cashier_id: 'cashier', sale_items: [{ product_id: 'p1', quantity: 2, unit_price: 200, cost_price: 100, total: 400 }] },
+      { id: 's2', warehouse_id: 'w1', total: 300, amount_paid: 300, change_amount: 0, payment_method: 'cash', status: 'completed', created_at: new Date().toISOString(), cashier_id: 'cashier', sale_items: [] },
+      { id: 's3', warehouse_id: 'w1', total: 50, amount_paid: 50, change_amount: 0, payment_method: 'cash', status: 'cancelled', created_at: new Date().toISOString(), cashier_id: 'cashier', sale_items: [] },
     ],
     financial_reversals: [{ id: 'r1', sale_id: 's2', kind: 'void' }],
   };
@@ -332,9 +333,9 @@ it('validates business records and sends deterministic scoped totals to the insi
   const response = await POST(request({ action: 'insights', organization_id: 'foreign-org' }));
   expect(response.status).toBe(200);
   expect(insights).toHaveBeenCalledWith(expect.objectContaining({
-    productCount: 1, unitsOnHand: 10, stockCost: 1000, salesTotal: 400, saleCount: 1,
+    productCount: 1, salesTotal: 400, saleCount: 1,
   }), undefined);
-  expect(chains).toHaveLength(4);
+  expect(chains).toHaveLength(5);
   expect(chains.every(chain => chain.eq.mock.calls.some(call => call[0] === 'organization_id' && call[1] === 'own-org'))).toBe(true);
 });
 

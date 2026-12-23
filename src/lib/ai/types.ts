@@ -1,5 +1,7 @@
 import type { ImportRow } from '@/lib/imports/preview';
 
+export type AISpeedMode = 'fast' | 'deep';
+
 export type SupportedAudioMime =
   | 'audio/webm'
   | 'audio/mp4'
@@ -48,6 +50,7 @@ export interface GeminiToolDeclaration {
 export type GeminiTurnPart =
   | { type: 'text'; text: string }
   | { type: 'image'; mime_type: string; data: string }
+  | { type: 'document'; mime_type: 'application/pdf'; data: string }
   | { type: 'thought'; signature?: string }
   | { type: 'function_call'; id?: string; name: string; arguments: Record<string, unknown> }
   | { type: 'function_result'; call_id?: string; name: string; result: unknown; is_error?: boolean };
@@ -88,18 +91,27 @@ export interface AIProvider {
   readonly stub: boolean;
   mapInventory(text: string): Promise<ImportRow[]>;
   mapInventoryImage?(image: string): Promise<ImportRow[]>;
+  mapInventoryPdf?(pdfDataUrl: string): Promise<ImportRow[]>;
   mapInvoiceImage?(image: string): Promise<ImportRow[]>;
   transcribeInventoryAudio?(audio: string): Promise<string>;
   transcribeAudio?(input: {
     bytes: Uint8Array;
     mimeType: SupportedAudioMime;
     languageHint?: 'en' | 'pcm' | 'ha' | 'auto';
-  }): Promise<{ transcript: string; detectedLanguage: 'en' | 'pcm' | 'ha' | 'mixed' | 'unknown' }>;
+  }): Promise<{
+    transcript: string;
+    detectedLanguage: 'en' | 'pcm' | 'ha' | 'mixed' | 'unknown';
+    usage?: GeminiTokenUsage;
+    model?: string;
+  }>;
   runToolStep?(input: {
     systemInstruction: string;
     messages: GeminiTurnMessage[];
     tools: GeminiToolDeclaration[];
     maxOutputTokens: number;
+    speedMode?: AISpeedMode;
+    abortSignal?: AbortSignal;
+    onTextDelta?: (chunk: string) => void;
   }): Promise<GeminiStepResponse>;
   insights(data: BusinessAggregate, question?: string): Promise<Insight[]>;
 }

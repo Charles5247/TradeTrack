@@ -3,15 +3,16 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { ArrowRight, ExternalLink, Sparkles, X } from 'lucide-react';
+import { ArrowRight, ExternalLink, Sparkles, Square, X } from 'lucide-react';
 import { useAuthStore, useUIStore } from '@/store';
 import { useCopy } from '@/i18n/text';
 import { createStockReview, loadStockReview } from '@/lib/ai/stock-review-draft';
 import { useOnlineStatus } from '@/hooks/use-online-status';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
+import { RichMarkdown } from '@/components/ai/rich-markdown';
 import { VoiceRecorder } from '@/components/ai/voice-recorder';
-import type { AgentTurnResult } from '@/lib/ai/harness/types';
+import type { AgentTurnResult, ChatStreamEvent } from '@/lib/ai/harness/types';
 
 function routeContextLabel(pathname: string | null): string {
   if (!pathname) return 'Shop overview';
@@ -46,11 +47,13 @@ function AssistantPanel({ ownerId, organizationId }: { ownerId: string; organiza
   const closeButton = useRef<HTMLButtonElement>(null);
   const preparing = useRef(false);
   const asking = useRef(false);
+  const askAbortRef = useRef<AbortController | null>(null);
   const open = useUIStore(state => Boolean(state?.assistantPanelOpen));
   const setOpen = useUIStore(state => state?.setAssistantPanelOpen);
 
   const [quickQuestion, setQuickQuestion] = useState('');
   const [askBusy, setAskBusy] = useState(false);
+  const [askStepLabel, setAskStepLabel] = useState('');
   const [quickReply, setQuickReply] = useState('');
   const [chatConversationId, setChatConversationId] = useState<string | null>(null);
   const [voiceNotice, setVoiceNotice] = useState('');
@@ -68,6 +71,7 @@ function AssistantPanel({ ownerId, organizationId }: { ownerId: string; organiza
   }, [open, pathname]);
 
   useEffect(() => () => {
+    askAbortRef.current?.abort();
     setOpen?.(false);
   }, [setOpen]);
 
@@ -99,17 +103,28 @@ function AssistantPanel({ ownerId, organizationId }: { ownerId: string; organiza
     );
   };
 
+  const stopQuickQuestion = () => {
+    askAbortRef.current?.abort();
+    askAbortRef.current = null;
+  };
+
   const askQuickQuestion = async (messageText: string, inputMode: 'text' | 'voice' = 'text') => {
     const trimmed = messageText.trim();
     if (!trimmed || asking.current || !navigator.onLine) return;
     asking.current = true;
+    const controller = new AbortController();
+    askAbortRef.current = controller;
     setAskBusy(true);
+    setAskStepLabel('');
+    setQuickReply('');
     setError('');
     setVoiceNotice('');
     try {
       const response = await fetch('/api/ai/chat', {
         method: 'POST',
+        signal: controller.signal,
         headers: {
+          Accept: 'application/x-ndjson, application/json',
           'Content-Type': 'application/json',
           'X-Track-Expected-Owner': ownerId,
           'X-Track-Expected-Organization': organizationId,
@@ -121,6 +136,58 @@ function AssistantPanel({ ownerId, organizationId }: { ownerId: string; organiza
           pageContext: { route: pathname || '/' },
         }),
       });
+      if (!isSameActiveOwner()) return;
+
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.includes('application/x-ndjson') && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let streamedText = '';
+        let finalTurn: AgentTurnResult | null = null;
+
+        const handleEvent = (event: ChatStreamEvent) => {
+          if (!isSameActiveOwner()) return;
+          if (event.type === 'step') {
+            setAskStepLabel(event.step.label);
+          } else if (event.type === 'delta') {
+            streamedText += event.text;
+            setQuickReply(streamedText);
+          } else if (event.type === 'final') {
+            finalTurn = event.data;
+          } else if (event.type === 'aborted') {
+            if (event.conversationId) setChatConversationId(event.conversationId);
+            if (event.partialReply) setQuickReply(event.partialReply);
+          } else if (event.type === 'error') {
+            throw new Error(event.error || 'Could not reach the assistant.');
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            handleEvent(JSON.parse(line) as ChatStreamEvent);
+          }
+        }
+        if (buffer.trim()) {
+          handleEvent(JSON.parse(buffer.trim()) as ChatStreamEvent);
+        }
+        if (!isSameActiveOwner()) return;
+        if (finalTurn) {
+          const completed = finalTurn as AgentTurnResult;
+          setChatConversationId(completed.conversationId);
+          setQuickReply(completed.reply);
+        }
+        if (inputMode === 'text') setQuickQuestion('');
+        return;
+      }
+
       const data = await response.json();
       if (!isSameActiveOwner()) return;
       if (!response.ok) {
@@ -131,12 +198,21 @@ function AssistantPanel({ ownerId, organizationId }: { ownerId: string; organiza
       setQuickReply(turn.reply);
       if (inputMode === 'text') setQuickQuestion('');
     } catch (cause) {
+      if ((cause as { name?: string })?.name === 'AbortError') {
+        return;
+      }
       if (isSameActiveOwner()) {
         setError(cause instanceof Error ? cause.message : 'Could not reach the assistant.');
       }
     } finally {
+      if (askAbortRef.current === controller) {
+        askAbortRef.current = null;
+      }
       asking.current = false;
-      setAskBusy(false);
+      if (isSameActiveOwner()) {
+        setAskBusy(false);
+        setAskStepLabel('');
+      }
     }
   };
 
@@ -270,15 +346,32 @@ function AssistantPanel({ ownerId, organizationId }: { ownerId: string; organiza
                   onChange={event => setQuickQuestion(event.target.value)}
                   className="min-h-11 text-base md:text-sm"
                 />
-                <button
-                  type="submit"
-                  disabled={askBusy || !isOnline || !quickQuestion.trim()}
-                  aria-label={copy('Ask assistant')}
-                  className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-lg bg-primary px-3 text-sm font-semibold text-primary-foreground disabled:opacity-50"
-                >
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </button>
+                {askBusy ? (
+                  <button
+                    type="button"
+                    onClick={stopQuickQuestion}
+                    aria-label={copy('Stop response')}
+                    className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-lg bg-[var(--c-text)] px-3 text-sm font-semibold text-[var(--c-surface)]"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={!isOnline || !quickQuestion.trim()}
+                    aria-label={copy('Ask assistant')}
+                    className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-lg bg-primary px-3 text-sm font-semibold text-primary-foreground disabled:opacity-50"
+                  >
+                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                )}
               </form>
+
+              {askBusy && askStepLabel && (
+                <p role="status" className="text-xs text-[var(--c-textMuted)]">
+                  {copy(askStepLabel)}
+                </p>
+              )}
 
               {voiceNotice && (
                 <p role="status" className="text-xs text-[var(--c-warn-ink)]">
@@ -288,7 +381,7 @@ function AssistantPanel({ ownerId, organizationId }: { ownerId: string; organiza
 
               {quickReply && (
                 <div role="status" className="rounded-lg border border-border bg-card p-2.5 text-sm text-foreground">
-                  <p className="whitespace-pre-wrap">{quickReply}</p>
+                  <RichMarkdown content={quickReply} streaming={askBusy} />
                 </div>
               )}
 

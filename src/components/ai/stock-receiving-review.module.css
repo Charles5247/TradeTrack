@@ -353,6 +353,78 @@
   border-color: color-mix(in srgb, var(--c-warn) 40%, var(--border));
 }
 
+.item[data-newly-arrived='true'] {
+  border-color: var(--c-primary);
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--c-primary) 16%, transparent);
+}
+
+.fuzzyBanner {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  margin: 8px 0 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in oklch, var(--c-primary) 35%, var(--c-border));
+  background: color-mix(in oklch, var(--c-primary) 8%, var(--c-surface));
+  font-size: 0.83rem;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.confirmUnitBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in oklch, var(--c-warn) 38%, var(--c-border));
+  background: var(--review-warn);
+  color: var(--review-warn-ink);
+  font-size: 0.83rem;
+}
+
+.marginBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--review-line);
+  background: var(--c-surfaceAlt);
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.marginBadge[data-tone='good'] {
+  color: var(--c-success-ink);
+}
+
+.marginBadge[data-tone='warn'] {
+  color: var(--c-warn-ink);
+}
+
+.marginBadge[data-tone='danger'] {
+  color: var(--c-danger-ink);
+}
+
+.marketSuggestionBox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in oklch, var(--c-primary) 30%, var(--c-border));
+  background: color-mix(in oklch, var(--c-primary) 6%, var(--c-surface));
+  font-size: 0.82rem;
+}
+
 .itemTop {
   display: flex;
   align-items: flex-start;
@@ -454,6 +526,13 @@
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(100px, 0.75fr);
 }
 
+@media (max-width: 640px) {
+  .matchFields,
+  .itemFields {
+    grid-template-columns: 1fr;
+  }
+}
+
 .matchFields label,
 .itemFields label {
   display: grid;
@@ -480,6 +559,12 @@
 .inputUnit:focus-within {
   outline: 2px solid var(--primary);
   outline-offset: 1px;
+}
+
+.inputUnit span {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-size: 0.82rem;
 }
 
 .inputUnit input {

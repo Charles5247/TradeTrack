@@ -187,14 +187,6 @@ export async function DELETE(request: Request, context: { params: Promise<{ id: 
     const { db, org, profile } = await apiContext(['business_owner']);
     assertExpectedAccount(request, profile);
 
-    const { data: sub, error: subErr } = await db.rpc('verify_business_subscription');
-    if (subErr) {
-      throw new AIApiError(503, 'AI_UNAVAILABLE', 'Assistant service is unavailable right now.');
-    }
-    if (!sub || !hasAIEntitlement(sub)) {
-      throw new AIApiError(403, 'AI_ENTITLEMENT_REQUIRED', 'AI requires an active introductory period or Growth plan and above.');
-    }
-
     const { data, error } = await db
       .from('ai_conversations')
       .delete()

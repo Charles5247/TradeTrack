@@ -287,4 +287,127 @@ describe('analytics-engine', () => {
     expect(result.kpis.transactionCount).toBe(1);
     expect(result.kpis.lowStockCount).toBe(0);
   });
+
+  it('groups days in Africa/Lagos (WAT), splits payment_breakdown, subtracts non-voided expenses for netOperatingProfit, and computes transferSuggestions', () => {
+    const result = computeBusinessAnalytics(
+      {
+        warehouses: [
+          { id: WH_MAIN, name: 'Main Store', is_main: true },
+          { id: WH_BRANCH, name: 'Annex', is_main: false },
+        ],
+        products: [
+          { id: 'p-rice', name: 'Rice 50kg', sku: 'RICE-50', cost_price: 40000, status: 'active' },
+        ],
+        inventory: [
+          { id: 'inv-main', product_id: 'p-rice', warehouse_id: WH_MAIN, quantity: 2, min_stock_level: 5 },
+          { id: 'inv-branch', product_id: 'p-rice', warehouse_id: WH_BRANCH, quantity: 25, min_stock_level: 5 },
+        ],
+        sales: [
+          // 2026-12-14T23:30:00Z is 2026-12-15 00:30 WAT (Africa/Lagos)
+          {
+            id: 's-wat',
+            warehouse_id: WH_MAIN,
+            total: 100000,
+            amount_paid: 100000,
+            change_amount: 0,
+            payment_method: 'split',
+            payment_breakdown: { cash: 40000, transfer: 35000, pos_terminal: 25000 },
+            status: 'completed',
+            created_at: '2026-12-14T23:30:00.000Z',
+            sale_items: [
+              { product_id: 'p-rice', quantity: 2, unit_price: 50000, cost_price: 40000, total: 100000 },
+            ],
+          },
+        ],
+        reversals: [],
+        expenses: [
+          { id: 'exp-1', amount: 5000, category: 'utilities', incurred_at: '2026-12-15T08:00:00.000Z' },
+          { id: 'exp-void', amount: 3000, category: 'transport', incurred_at: '2026-12-15T09:00:00.000Z' },
+        ],
+        expenseVoids: [{ expense_id: 'exp-void' }],
+      },
+      { preset: '7d', warehouseId: 'all', compare: false },
+      NOW,
+    );
+
+    expect(result.timezone).toBe('Africa/Lagos');
+    // Sale at 23:30 UTC Dec 14 must land on Dec 15 WAT (last bucket)
+    expect(result.dailySeries[6]).toMatchObject({ date: '2026-12-15', netRevenue: 100000, transactions: 1 });
+    expect(result.dailySeries[5]).toMatchObject({ date: '2026-12-14', netRevenue: 0, transactions: 0 });
+    expect(result.kpis.cashCollected).toBe(40000);
+    expect(result.kpis.transferCollected).toBe(35000);
+    expect(result.kpis.posTerminalCollected).toBe(25000);
+    expect(result.kpis.splitUnallocated).toBe(0);
+    expect(result.kpis.grossProfit).toBe(20000);
+    expect(result.kpis.totalExpenses).toBe(5000);
+    expect(result.kpis.expenseCount).toBe(1);
+    expect(result.kpis.netOperatingProfit).toBe(15000);
+    expect(result.expensesByCategory).toEqual([{ category: 'utilities', amount: 5000, count: 1 }]);
+    expect(result.transferSuggestions).toEqual([
+      {
+        productId: 'p-rice',
+        productName: 'Rice 50kg',
+        sku: 'RICE-50',
+        fromWarehouseId: WH_BRANCH,
+        fromWarehouseName: 'Annex',
+        toWarehouseId: WH_MAIN,
+        toWarehouseName: 'Main Store',
+        availableSurplus: 15,
+        suggestedTransferQty: 8,
+      },
+    ]);
+  });
+
+  it('prefers get_ai_business_analytics RPC when available and avoids full-table scans', async () => {
+    const rpcPayload = {
+      period: { from: '2026-12-09', to: '2026-12-15', label: '2026-12-09 to 2026-12-15', days: 7 },
+      comparisonPeriod: null,
+      timezone: 'Africa/Lagos' as const,
+      warehouses: [{ id: WH_MAIN, name: 'Main Store', isMain: true }],
+      selectedWarehouseId: 'all',
+      kpis: {
+        netRevenue: 50000,
+        grossSales: 50000,
+        discountsTotal: 0,
+        reversalsCount: 0,
+        reversalsTotal: 0,
+        transactionCount: 1,
+        averageBasket: 50000,
+        collectedAmount: 50000,
+        outstandingBalance: 0,
+        grossProfit: 10000,
+        grossMarginPercent: 20,
+        costedUnits: 1,
+        uncostedUnits: 0,
+        costCoveragePercent: 100,
+        lowStockCount: 0,
+        totalExpenses: 2000,
+        expenseCount: 1,
+        netOperatingProfit: 8000,
+        deltas: { netRevenuePercent: null, transactionCountPercent: null, grossProfitPercent: null },
+      },
+      dailySeries: [],
+      paymentMix: [],
+      topProducts: [],
+      slowProducts: [],
+      lowStockItems: [],
+      expensesByCategory: [{ category: 'utilities', amount: 2000, count: 1 }],
+      transferSuggestions: [],
+      limitations: [],
+    };
+    const fromSpy = vi.fn();
+    const rpcSpy = vi.fn().mockResolvedValue({ data: rpcPayload, error: null });
+
+    const result = await getBusinessAnalytics({ rpc: rpcSpy, from: fromSpy }, 'org-1', { preset: '7d', compare: false }, NOW);
+    expect(rpcSpy).toHaveBeenCalledWith('get_ai_business_analytics', {
+      p_from: '2026-12-09',
+      p_to: '2026-12-15',
+      p_prev_from: null,
+      p_prev_to: null,
+      p_warehouse_id: null,
+    });
+    expect(fromSpy).not.toHaveBeenCalled();
+    expect(result.period.label).toBe('Last 7 days');
+    expect(result.kpis.netOperatingProfit).toBe(8000);
+  });
 });

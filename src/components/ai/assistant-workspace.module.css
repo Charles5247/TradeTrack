@@ -30,6 +30,15 @@
   overflow: hidden;
 }
 
+@media (min-width: 1024px) {
+  .shell {
+    height: calc(100dvh - var(--header-h, 60px) - 5.5rem);
+    max-height: calc(100dvh - var(--header-h, 60px) - 5.5rem);
+    min-height: 520px;
+    overflow: hidden;
+  }
+}
+
 .shell :where(button, a, input, select, textarea, summary) {
   touch-action: manipulation;
 }
@@ -48,20 +57,27 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
-  min-height: 48px;
-  padding: 6px 14px;
+  gap: 8px;
+  min-height: 52px;
+  padding: 4px 12px;
   border-bottom: 1px solid var(--ws-border);
   background: var(--ws-surface);
   flex-shrink: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.topbar::-webkit-scrollbar {
+  display: none;
 }
 
 .topbarBrand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 .topbarTitle {
@@ -80,7 +96,8 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .iconBtn {
@@ -90,13 +107,15 @@
   gap: 6px;
   min-height: 44px;
   min-width: 44px;
-  padding: 0 12px;
+  padding: 0 10px;
   border-radius: 8px;
   border: 1px solid var(--ws-border);
   background: var(--ws-surface);
   color: var(--ws-ink);
   font-size: 13px;
   font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 140ms ease, border-color 140ms ease;
 }
@@ -104,6 +123,12 @@
 .iconBtn:hover:not(:disabled) {
   background: var(--ws-surface-alt);
   border-color: var(--ws-border-strong);
+}
+
+.iconBtn[aria-pressed='true'] {
+  background: var(--ws-tint);
+  border-color: var(--ws-primary);
+  color: var(--ws-primary);
 }
 
 .iconBtn:disabled {
@@ -139,10 +164,16 @@
 
 /* ── Split Command Canvas (Desktop >= 1024px) ─────────────────────────────── */
 .split {
-  display: grid;
-  grid-template-columns: minmax(360px, 38%) minmax(0, 62%);
+  display: flex;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.split[data-centered='true'] {
+  justify-content: center;
+  background: var(--ws-bg);
 }
 
 .chatColumn {
@@ -150,16 +181,87 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow-y: auto;
+  flex: 0 0 var(--ws-chat-w, 400px);
+  width: var(--ws-chat-w, 400px);
   border-inline-end: 1px solid var(--ws-border);
   background: var(--ws-surface);
 }
 
+.split[data-centered='true'] .chatColumn {
+  flex: 1 1 auto;
+  width: min(100%, 760px);
+  max-width: 760px;
+  margin-inline: auto;
+  border-inline: 1px solid var(--ws-border);
+}
+
+.resizeHandle {
+  position: relative;
+  flex: 0 0 9px;
+  width: 9px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: col-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  touch-action: none;
+  z-index: 5;
+}
+
+.resizeHandle::before {
+  content: '';
+  width: 1px;
+  height: 100%;
+  background: var(--ws-border);
+  transition: background 140ms ease, width 140ms ease;
+}
+
+.resizeHandle:hover::before,
+.resizeHandle:focus-visible::before,
+.resizeHandle[data-dragging='true']::before {
+  width: 2px;
+  background: var(--ws-primary);
+}
+
+.resizeGrip {
+  position: absolute;
+  width: 3px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--ws-border-strong);
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+.resizeHandle:hover .resizeGrip,
+.resizeHandle:focus-visible .resizeGrip,
+.resizeHandle[data-dragging='true'] .resizeGrip {
+  background: var(--ws-primary);
+  opacity: 1;
+}
+
 .canvasColumn {
+  flex: 1 1 0%;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  padding: 20px 24px 32px;
+  padding: 16px 24px 32px;
   background: var(--ws-bg);
+}
+
+.canvasToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--ws-border);
 }
 
 /* ── Mobile Canvas Sticky Pill + Inline Summary (< 1024px) ────────────────── */
@@ -173,20 +275,31 @@
 
 @media (max-width: 1023px) {
   .shell {
-    min-height: calc(100dvh - var(--header-h, 60px) - 0.75rem);
+    height: calc(100dvh - var(--header-h, 60px) - 1rem);
+    max-height: calc(100dvh - var(--header-h, 60px) - 1rem);
+    min-height: 0;
     border-radius: 10px;
-    overflow: visible;
+    overflow: hidden;
   }
 
   .split {
-    grid-template-columns: minmax(0, 1fr);
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
   }
 
-  .chatColumn {
-    border-inline-end: 0;
-    min-height: calc(100dvh - var(--header-h, 60px) - 7rem);
+  .chatColumn,
+  .split[data-centered='true'] .chatColumn {
+    flex: 1 1 0%;
+    width: 100%;
+    max-width: none;
+    border-inline: 0;
+    min-height: 0;
+    overflow: hidden;
   }
 
+  .resizeHandle,
   .canvasColumn {
     display: none;
   }
@@ -266,10 +379,10 @@
 
 .emptyHero {
   margin: auto 0;
-  padding: 20px 6px;
+  padding: 12px 6px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
 }
 
 .emptyHero h2 {
