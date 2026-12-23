@@ -70,12 +70,16 @@ Required fields:
 - `address` (optional)
 - `city`, `state` (optional)
 
-If a business owner account has no state recorded, the owner is asked to
-select the business state or FCT on the next online dashboard login before
-continuing. Staff are not asked for personal location. The value is stored
-on the merchant profile and is visible in the platform owner's merchant
-details. When offline, the dashboard remains available and the check retries
-after connectivity returns.
+Active business owners of existing merchant accounts are asked once on their
+next online dashboard login to confirm or correct the shop's state or FCT,
+even if a state is already recorded; the existing value is preselected.
+Owners who enter a state during self-serve signup are not asked to enter it
+again. Staff are not asked for personal location. The value is stored on the
+merchant profile and is visible in the platform owner's merchant details. The
+state also informs regional lifetime-offer eligibility; it does not make an
+offer available unless the offer is enabled and the business meets its other
+eligibility rules. When offline, the dashboard remains available and the
+check retries after connectivity returns.
 
 ### Step 3: Document Verification
 

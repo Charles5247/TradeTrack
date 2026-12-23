@@ -7,31 +7,38 @@ import { NIGERIAN_STATES } from '@/lib/ai/local-price-contract';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 
-type GateState = 'checking' | 'required' | 'complete' | 'offline' | 'error';
+type GateState = 'checking' | 'required' | 'complete' | 'error';
+
+function subscribeToOnlineStatus(onChange: () => void) {
+  window.addEventListener('online', onChange);
+  window.addEventListener('offline', onChange);
+  return () => {
+    window.removeEventListener('online', onChange);
+    window.removeEventListener('offline', onChange);
+  };
+}
+
+function getOnlineStatus() {
+  return navigator.onLine;
+}
+
+function getServerOnlineStatus() {
+  return true;
+}
 
 export function MerchantLocationGate({ children }: { children: React.ReactNode }) {
   const user = useAuthStore(state => state.user);
+  const isOnline = React.useSyncExternalStore(subscribeToOnlineStatus, getOnlineStatus, getServerOnlineStatus);
   const [gateState, setGateState] = React.useState<GateState>('checking');
+  const [gateFor, setGateFor] = React.useState<string | null>(null);
   const [selectedState, setSelectedState] = React.useState('');
   const [retry, setRetry] = React.useState(0);
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState('');
+  const ownerKey = user?.id && user.organization_id ? `${user.id}:${user.organization_id}` : null;
 
   React.useEffect(() => {
-    const retryOnline = () => setRetry(value => value + 1);
-    window.addEventListener('online', retryOnline);
-    return () => window.removeEventListener('online', retryOnline);
-  }, []);
-
-  React.useEffect(() => {
-    if (user?.role !== 'business_owner' || !user.organization_id) {
-      setGateState('complete');
-      return;
-    }
-    if (!navigator.onLine) {
-      setGateState('offline');
-      return;
-    }
+    if (user?.role !== 'business_owner' || !user.organization_id || !isOnline) return;
 
     let cancelled = false;
     void (async () => {
@@ -43,23 +50,32 @@ export function MerchantLocationGate({ children }: { children: React.ReactNode }
           cache: 'no-store',
           signal: AbortSignal.timeout(8000),
         });
-        const result = await response.json() as { required?: boolean; error?: string };
+        const result = await response.json() as { required?: boolean; state?: string | null; error?: string };
         if (!response.ok || typeof result.required !== 'boolean')
           throw new Error(result.error || 'Unable to check the business location.');
-        if (!cancelled) setGateState(result.required ? 'required' : 'complete');
+        if (!cancelled) {
+          setSelectedState(
+            typeof result.state === 'string'
+              ? NIGERIAN_STATES.find(state => state.toLowerCase() === result.state?.trim().toLowerCase()) ?? ''
+              : '',
+          );
+          setGateFor(`${user.id}:${user.organization_id}`);
+          setGateState(result.required ? 'required' : 'complete');
+        }
       } catch {
         if (!cancelled) {
           setError('We could not check the business location. Retry when you are online.');
+          setGateFor(`${user.id}:${user.organization_id}`);
           setGateState('error');
         }
       }
     })();
 
     return () => { cancelled = true; };
-  }, [user?.id, user?.organization_id, user?.role, retry]);
+  }, [user?.id, user?.organization_id, user?.role, isOnline, retry]);
 
   const saveLocation = async () => {
-    if (!selectedState || saving) return;
+    if (!selectedState || !ownerKey || saving) return;
     setSaving(true);
     setError('');
     try {
@@ -77,6 +93,7 @@ export function MerchantLocationGate({ children }: { children: React.ReactNode }
       const result = await response.json() as { required?: boolean; error?: string };
       if (!response.ok || result.required !== false)
         throw new Error(result.error || 'Unable to save the business location. Try again.');
+      setGateFor(ownerKey);
       setGateState('complete');
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : 'Unable to save the business location. Try again.');
@@ -85,16 +102,20 @@ export function MerchantLocationGate({ children }: { children: React.ReactNode }
     }
   };
 
-  if (gateState === 'checking') {
+  if (user?.role !== 'business_owner' || !ownerKey || !isOnline) return <>{children}</>;
+
+  const currentState = gateFor === ownerKey ? gateState : 'checking';
+
+  if (currentState === 'checking') {
     return <div className="p-6 text-sm text-muted-foreground" role="status">Checking your business location…</div>;
   }
 
-  if (gateState === 'required') {
+  if (currentState === 'required') {
     return <Dialog open onOpenChange={() => {}}>
       <DialogContent className="w-[calc(100vw-2rem)] max-w-md [&>button:last-child]:hidden">
         <DialogTitle>Where is your business located?</DialogTitle>
         <DialogDescription>
-          Select your shop’s state or the FCT to continue. This is the business location, not your personal location.
+          Confirm or select your shop’s state or the FCT to continue. This is the business location, not your personal location.
         </DialogDescription>
         <label htmlFor="merchant-business-state" className="text-sm font-medium">Business state / FCT</label>
         <select
@@ -116,7 +137,7 @@ export function MerchantLocationGate({ children }: { children: React.ReactNode }
   }
 
   return <>
-    {gateState === 'error' && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm">
+    {currentState === 'error' && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm">
       <p>{error}</p>
       <Button type="button" size="sm" variant="outline" onClick={() => setRetry(value => value + 1)}>Retry</Button>
     </div>}

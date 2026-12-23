@@ -157,6 +157,7 @@ export async function POST(request: NextRequest) {
           contact_phone: phone || null,
           country,
           state: state || null,
+          state_confirmed_at: state ? new Date().toISOString() : null,
           business_type: industry,
           subscription_plan_id: TRIAL_PLAN_ID,
           status: "active",

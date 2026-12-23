@@ -1250,6 +1250,7 @@ export type Database = {
           address: string | null;
           city: string | null;
           state: string | null;
+          state_confirmed_at: string | null;
           country: string;
           logo_url: string | null;
           onboarding_completed: boolean;
@@ -1278,6 +1279,7 @@ export type Database = {
           address?: string | null;
           city?: string | null;
           state?: string | null;
+          state_confirmed_at?: string | null;
           country?: string;
           logo_url?: string | null;
           onboarding_completed?: boolean;

@@ -40,12 +40,15 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   if (!owner.authorized) return owner.response;
 
   const { data: merchant, error } = await owner.db.from('merchants')
-    .select('id,state').eq('organization_id', owner.organizationId)
+    .select('id,state,state_confirmed_at').eq('organization_id', owner.organizationId)
     .order('created_at', { ascending: false }).limit(1).maybeSingle();
   if (error) return NextResponse.json({ error: 'Unable to check the business location' }, { status: 503 });
   if (!merchant) return NextResponse.json({ error: 'Business profile unavailable. Contact support.' }, { status: 404 });
 
-  return NextResponse.json({ required: !merchant.state?.trim() }, {
+  return NextResponse.json({
+    required: !merchant.state_confirmed_at || !merchant.state?.trim(),
+    state: merchant.state,
+  }, {
     headers: { 'Cache-Control': 'no-store' },
   });
 }
@@ -69,14 +72,21 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   if (!state) return NextResponse.json({ error: 'Choose a valid Nigerian state or FCT' }, { status: 400 });
 
   const { data: merchant, error: lookupError } = await owner.db.from('merchants')
-    .select('id,state').eq('organization_id', owner.organizationId)
+    .select('id,state,state_confirmed_at').eq('organization_id', owner.organizationId)
     .order('created_at', { ascending: false }).limit(1).maybeSingle();
   if (lookupError) return NextResponse.json({ error: 'Unable to save the business location' }, { status: 503 });
   if (!merchant) return NextResponse.json({ error: 'Business profile unavailable. Contact support.' }, { status: 404 });
-  if (merchant.state?.trim()) return NextResponse.json({ required: false });
+  if (merchant.state_confirmed_at && merchant.state?.trim())
+    return NextResponse.json({ required: false });
 
-  let update = owner.db.from('merchants').update({ state })
+  let update = owner.db.from('merchants').update({
+    state,
+    state_confirmed_at: new Date().toISOString(),
+  })
     .eq('id', merchant.id).eq('organization_id', owner.organizationId);
+  update = merchant.state_confirmed_at === null
+    ? update.is('state_confirmed_at', null)
+    : update.eq('state_confirmed_at', merchant.state_confirmed_at);
   update = merchant.state === null ? update.is('state', null) : update.eq('state', merchant.state);
   const { data: saved, error: saveError } = await update.select('id').maybeSingle();
   if (saveError) return NextResponse.json({ error: 'Unable to save the business location. Try again.' }, { status: 503 });

@@ -6,6 +6,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({
   user: { id: 'owner', organization_id: 'org', role: 'business_owner' },
   getSession: vi.fn(),
+  existingState: null as string | null,
 }));
 
 vi.mock('@/store', () => ({
@@ -26,12 +27,15 @@ import { MerchantLocationGate } from './merchant-location-gate';
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   state.user = { id: 'owner', organization_id: 'org', role: 'business_owner' };
+  state.existingState = null;
   state.getSession.mockReset().mockResolvedValue({
     data: { session: { access_token: 'test-token' } },
   });
   vi.stubGlobal('fetch', vi.fn().mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => ({
     ok: true,
-    json: async () => init?.method === 'POST' ? { required: false } : { required: true },
+    json: async () => init?.method === 'POST'
+      ? { required: false }
+      : { required: true, state: state.existingState },
   })));
   Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
 });
@@ -70,5 +74,12 @@ it('keeps offline dashboard access available without making a location request',
   const view = await mount();
   expect(view.host.textContent).toContain('Dashboard content');
   expect(fetch).not.toHaveBeenCalled();
+  await view.cleanup();
+});
+
+it('preselects the state already on file so the owner can confirm it', async () => {
+  state.existingState = 'Kaduna';
+  const view = await mount();
+  expect((view.host.querySelector('select') as HTMLSelectElement).value).toBe('Kaduna');
   await view.cleanup();
 });
