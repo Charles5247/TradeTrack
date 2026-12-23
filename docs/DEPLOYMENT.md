@@ -80,6 +80,17 @@ Existing organizations keep their current subscription/trial fields and transact
 
 Migration `20261019113049_signup_30_day_trial_at_creation.sql` changes only self-serve signup: every new self-serve account starts its 30-day Business-plan trial immediately, with no registration verification or payment required before the trial. Staff-onboarded organizations still use the verification flow above. Apply this migration after `20261014222356_signup_full_access_trial.sql` in the target environment.
 
+### Merchant business-location confirmation
+
+Apply `20261223102626_business_location_confirmation.sql` after
+`20261222150000_stock_units_nigeria_and_intake_quota.sql` and before deploying
+the application code that uses it. The migration adds a nullable confirmation
+timestamp without changing existing state values. Existing merchant rows remain
+unconfirmed so each active business owner is asked once to confirm or correct
+the shop state on their next online dashboard login. Self-serve signups that
+already provide a state are marked confirmed at signup and are not prompted
+again.
+
 ### Configure Storage
 
 1. Storage → Create bucket: `product-images` (public).
