@@ -9,6 +9,7 @@ import { ResponsiveTableScope } from '@/components/ui/responsive-table-scope';
 import { NotificationSync } from '@/components/notifications/notification-sync';
 import { AssistantLauncher } from '@/components/ai/assistant-launcher';
 import { MerchantArrival } from '@/components/subscriptions/merchant-arrival';
+import { MerchantLocationGate } from '@/components/merchants/merchant-location-gate';
 
 interface DashboardLayoutProps {
   children: React.ReactNode;
@@ -39,10 +40,12 @@ export function DashboardLayout({ children }: DashboardLayoutProps) {
   // hack to counteract it.
   return (
     <AppScreen pos={pos} dense={dense} noPadding={pos}>
-      <NotificationSync />
-      <ResponsiveTableScope>{children}</ResponsiveTableScope>
-      <AssistantLauncher />
-      <MerchantArrival />
+      <MerchantLocationGate>
+        <NotificationSync />
+        <ResponsiveTableScope>{children}</ResponsiveTableScope>
+        <AssistantLauncher />
+        <MerchantArrival />
+      </MerchantLocationGate>
     </AppScreen>
   );
 }

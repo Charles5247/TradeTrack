@@ -70,6 +70,13 @@ Required fields:
 - `address` (optional)
 - `city`, `state` (optional)
 
+If a business owner account has no state recorded, the owner is asked to
+select the business state or FCT on the next online dashboard login before
+continuing. Staff are not asked for personal location. The value is stored
+on the merchant profile and is visible in the platform owner's merchant
+details. When offline, the dashboard remains available and the check retries
+after connectivity returns.
+
 ### Step 3: Document Verification
 
 Documents to submit (via support channel or future upload feature):
