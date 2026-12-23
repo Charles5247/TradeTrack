@@ -1,6 +1,6 @@
 'use client';
 
-import { useSyncExternalStore } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import { AccessGuard } from '@/components/shared/access-guard';
 import { AssistantWorkspace } from '@/components/ai/assistant-workspace';
 import { useAuthStore } from '@/store';
@@ -19,13 +19,19 @@ export default function AssistantPage() {
     getInitialConversationId,
     () => null,
   );
+  const ownerId = user?.id ?? null;
+  const organizationId = user?.organization_id ?? null;
+  const scope = useMemo(
+    () => (ownerId && organizationId ? { ownerId, organizationId } : null),
+    [ownerId, organizationId],
+  );
 
   return (
     <AccessGuard allow={['business_owner']}>
-      {user?.role === 'business_owner' && user.status === 'active' && user.organization_id && (
+      {user?.role === 'business_owner' && user.status === 'active' && scope && (
         <AssistantWorkspace
-          key={`${user.organization_id}:${user.id}`}
-          scope={{ ownerId: user.id, organizationId: user.organization_id }}
+          key={`${scope.organizationId}:${scope.ownerId}`}
+          scope={scope}
           initialConversationId={initialConversationId}
         />
       )}

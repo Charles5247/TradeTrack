@@ -789,7 +789,13 @@ export function AssistantWorkspace({
             setCanvasExpanded(false);
           } else if (existing && event.jobId && existing.job === event.jobId) {
             stagedJobIdInTurn = existing.job;
+            setProposal(existing);
+            setProposalAutoClosed(false);
+            setDraftRows(existing.rows ?? []);
+            setIntakeNotice('');
+            setPendingDraftCollision(null);
             setActiveCanvas({ type: 'stock_review', jobId: existing.job });
+            setCanvasExpanded(false);
           }
           return null;
         }

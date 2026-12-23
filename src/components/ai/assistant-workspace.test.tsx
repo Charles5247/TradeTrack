@@ -565,3 +565,96 @@ it('renders Draft Collision Banner with Replace/Keep choices and supports liveHa
   );
   expect(host.querySelector('[data-testid="draft-collision-banner"]')).toBeNull();
 }, 15_000);
+
+it('mounts StockReceivingReview immediately when staging_rows auto-hydrates the newly created jobId and settles tool step pill', async () => {
+  const newJobId = '00000000-0000-4000-8000-000000000901';
+  const hydratedDraft: StockReviewDraft = {
+    version: 1,
+    revision: 1,
+    ownerId: scope.ownerId,
+    organizationId: scope.organizationId,
+    job: newJobId,
+    sourceRows: [{ name: 'Royal Stallion Rice 50kg', opening_stock: '12', cost_price: '78000' }],
+    rows: null,
+  };
+  // Initial mount sees no saved draft; during staging_rows, loadStockReview auto-hydrates the server's brand-new jobId.
+  mock.load.mockResolvedValueOnce(null).mockResolvedValueOnce(hydratedDraft);
+
+  const encoder = new TextEncoder();
+  const ndjsonBody = [
+    JSON.stringify({
+      type: 'step',
+      step: { step: 1, maxSteps: 6, toolName: 'propose_stock_intake', label: 'Preparing stock intake draft for review...', status: 'running' },
+    }),
+    JSON.stringify({
+      type: 'staging_rows',
+      jobId: newJobId,
+      mode: 'replace',
+      rows: hydratedDraft.sourceRows,
+    }),
+    JSON.stringify({
+      type: 'step',
+      step: { step: 1, maxSteps: 6, toolName: 'propose_stock_intake', label: 'Preparing stock intake draft for review...', status: 'completed', durationMs: 1400 },
+    }),
+    JSON.stringify({
+      type: 'final',
+      data: {
+        conversationId: '00000000-0000-4000-8000-000000000902',
+        assistantMessageId: '00000000-0000-4000-8000-000000000903',
+        reply: 'Prepared 1 item(s) from XLSX on the Stock Staging Board.',
+        intent: 'stock_intake',
+        activeCanvas: { type: 'stock_review', jobId: newJobId },
+        createdStockJob: { jobId: newJobId, rows: hydratedDraft.sourceRows, append: false },
+        steps: [
+          { step: 1, maxSteps: 6, toolName: 'propose_stock_intake', label: 'Preparing stock intake draft for review...', status: 'running' },
+          { step: 1, maxSteps: 6, toolName: 'propose_stock_intake', label: 'Preparing stock intake draft for review...', status: 'completed', durationMs: 1400 },
+        ],
+        telemetry: {
+          stepCount: 1,
+          toolsCalled: ['propose_stock_intake'],
+          inputTokens: 0,
+          outputTokens: 0,
+          thoughtTokens: 0,
+          estimatedCostUsd: 0,
+          latencyMs: 1400,
+          outcome: 'completed',
+        },
+      },
+    }),
+  ].join('\n') + '\n';
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async url => {
+      if (String(url) === '/api/ai') {
+        return Response.json({ stub: true, channels: { in_app: true, email: false, sms: false }, preferences: { in_app: false, email: false, sms: false } });
+      }
+      if (String(url) === '/api/ai/chat') {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode(ndjsonBody));
+              controller.close();
+            },
+          }),
+          { headers: { 'Content-Type': 'application/x-ndjson' } },
+        );
+      }
+      return Response.json({});
+    }),
+  );
+
+  await act(async () => root.render(<AssistantWorkspace scope={scope} />));
+
+  const composer = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message the assistant"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, 'Add this stocks');
+    composer.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')!.click());
+
+  const canvas = host.querySelector('[aria-label="Stock receiving canvas"]');
+  expect(canvas).not.toBeNull();
+  expect(canvas?.textContent).toContain(newJobId);
+  expect(host.textContent).toContain('Used 1 tool');
+}, 15_000);

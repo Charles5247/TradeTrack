@@ -29,17 +29,27 @@ export function ToolCallDisclosure({
   const [expanded, setExpanded] = React.useState(false);
   const reduceMotion = Boolean(useReducedMotion());
 
-  if (steps.length === 0) return null;
+  // Deduplicate legacy stored step logs where both 'running' and 'completed'
+  // entries were saved for the same (step, toolName), keeping the latest status.
+  const dedupedSteps = React.useMemo(() => {
+    const byKey = new Map<string, AgentStepEvent>();
+    for (const s of steps) {
+      byKey.set(`${s.step}:${s.toolName}`, s);
+    }
+    return Array.from(byKey.values());
+  }, [steps]);
 
-  const runningSteps = steps.filter((s) => s.status === 'running');
-  const activeStep = runningSteps[runningSteps.length - 1] ?? steps[steps.length - 1];
+  if (dedupedSteps.length === 0) return null;
+
+  const runningSteps = isLive ? dedupedSteps.filter((s) => s.status === 'running') : [];
+  const activeStep = runningSteps[runningSteps.length - 1] ?? dedupedSteps[dedupedSteps.length - 1];
   const hasRunning = isLive || runningSteps.length > 0;
-  const totalMs = steps.reduce((sum, s) => sum + (typeof s.durationMs === 'number' ? s.durationMs : 0), 0);
+  const totalMs = dedupedSteps.reduce((sum, s) => sum + (typeof s.durationMs === 'number' ? s.durationMs : 0), 0);
   const formattedTotal = formatDurationMs(totalMs);
 
   const summaryText = hasRunning
     ? activeStep?.label || 'Working on your request...'
-    : `Used ${steps.length} ${steps.length === 1 ? 'tool' : 'tools'}${formattedTotal ? ` · ${formattedTotal}` : ''}`;
+    : `Used ${dedupedSteps.length} ${dedupedSteps.length === 1 ? 'tool' : 'tools'}${formattedTotal ? ` · ${formattedTotal}` : ''}`;
 
   return (
     <MotionConfig reducedMotion="user">
@@ -89,7 +99,7 @@ export function ToolCallDisclosure({
               className="w-full max-w-md overflow-hidden"
             >
               <ul className="space-y-1.5 rounded-xl border border-[var(--c-border)] bg-[var(--c-surface)] px-3 py-2.5 text-xs">
-                {steps.map((step, index) => {
+                {dedupedSteps.map((step, index) => {
                   const stepDuration = formatDurationMs(step.durationMs);
                   return (
                     <li
@@ -97,7 +107,7 @@ export function ToolCallDisclosure({
                       className="flex items-center justify-between gap-2 text-[var(--c-text)]"
                     >
                       <span className="flex min-w-0 items-center gap-2">
-                        {step.status === 'running' ? (
+                        {isLive && step.status === 'running' ? (
                           <Loader2
                             className={cn(
                               'h-3.5 w-3.5 shrink-0 text-[var(--c-primary)]',

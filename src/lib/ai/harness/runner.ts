@@ -451,7 +451,14 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<AgentTurnR
   let partialReply = '';
 
   const emitStep = (event: AgentStepEvent) => {
-    steps.push(event);
+    const existingIdx = steps.findIndex(
+      s => s.step === event.step && s.toolName === event.toolName,
+    );
+    if (existingIdx >= 0) {
+      steps[existingIdx] = event;
+    } else {
+      steps.push(event);
+    }
     input.onStep?.(event);
   };
 
