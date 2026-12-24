@@ -6,7 +6,9 @@ const actor = '10000000-0000-0000-0000-000000000001';
 const other = '10000000-0000-0000-0000-000000000002';
 const org = '20000000-0000-0000-0000-000000000001';
 const request = '30000000-0000-0000-0000-000000000001';
+const expiredRequest = '30000000-0000-0000-0000-000000000003';
 const sale = '40000000-0000-0000-0000-000000000001';
+const expiredSale = '40000000-0000-0000-0000-000000000003';
 const hash = 'a'.repeat(64);
 
 it('binds an approved discount to one checkout and accepts its later upload', async () => {
@@ -46,6 +48,17 @@ it('binds an approved discount to one checkout and accepts its later upload', as
     await db.exec(`CREATE TRIGGER sale_controls BEFORE INSERT ON public.sales
       FOR EACH ROW EXECUTE FUNCTION track_private.guard_financial_change()`);
     await db.exec(readFileSync('supabase/migrations/20261124120000_bind_discount_approval_to_checkout.sql', 'utf8'));
+    await db.exec(readFileSync('supabase/migrations/20261224083654_allow_idempotent_discount_sale_upload.sql', 'utf8'));
+
+    await db.exec(`INSERT INTO public.discount_requests
+      (id, organization_id, requester_id, cart_hash, cart_subtotal, discount_amount,
+       status, used_at, expires_at, sale_id, decider_id, reason)
+      VALUES ('${expiredRequest}', '${org}', '${actor}', '${hash}', 10000, 88,
+        'approved', null, now() - interval '1 minute', null, '${other}', 'Customer discount')`);
+    await expect(db.exec(`INSERT INTO public.sales(id, organization_id, cashier_id, subtotal, discount,
+      discount_request_id, discount_cart_hash, discount_reason)
+      VALUES ('${expiredSale}', '${org}', '${actor}', 10000, 88,
+        '${expiredRequest}', '${hash}', 'Owner approved')`)).rejects.toThrow('invalid, expired');
 
     const claim = (checkout: string, amount = 88) => db.query(
       'SELECT public.claim_discount_checkout($1,$2,$3,$4,$5)',
@@ -76,6 +89,18 @@ it('binds an approved discount to one checkout and accepts its later upload', as
     );
     expect(result.rows[0].sale_id).toBe(sale);
     expect(result.rows[0].used_at).not.toBeNull();
+    await db.exec(`INSERT INTO public.sales(id, organization_id, cashier_id, subtotal, discount,
+      discount_request_id, discount_cart_hash, discount_reason)
+      VALUES ('${sale}', '${org}', '${actor}', 10000, 88, '${request}', '${hash}', 'Owner approved')
+      ON CONFLICT (id) DO NOTHING`);
+    const replay = await db.query<{ sale_id: string; used_at: Date | null; sale_count: number }>(
+      `SELECT request.sale_id, request.used_at,
+        (SELECT count(*)::integer FROM public.sales WHERE id = '${sale}') AS sale_count
+       FROM public.discount_requests request WHERE request.id = '${request}'`,
+    );
+    expect(replay.rows[0].sale_id).toBe(sale);
+    expect(replay.rows[0].used_at).toEqual(result.rows[0].used_at);
+    expect(replay.rows[0].sale_count).toBe(1);
   } finally {
     await db.close();
   }

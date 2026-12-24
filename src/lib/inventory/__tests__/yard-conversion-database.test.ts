@@ -6,6 +6,7 @@ const org = '10000000-0000-0000-0000-000000000001';
 const owner = '20000000-0000-0000-0000-000000000001';
 const warehouse = '30000000-0000-0000-0000-000000000001';
 const oldProduct = '40000000-0000-0000-0000-000000000001';
+const newProduct = '40000000-0000-0000-0000-000000000002';
 const operation = '50000000-0000-0000-0000-000000000001';
 let db: PGlite;
 
@@ -13,9 +14,17 @@ beforeAll(async () => {
   db = new PGlite();
   await db.exec(`CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;
     CREATE SCHEMA auth; CREATE SCHEMA track_private;
+  CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+    SELECT nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
+  $$;
+  GRANT USAGE ON SCHEMA auth TO authenticated;
+  GRANT EXECUTE ON FUNCTION auth.uid() TO authenticated;
     CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE AS $$ SELECT '{"role":"service_role"}'::jsonb $$;
     CREATE TABLE organizations(id uuid PRIMARY KEY);
     CREATE TABLE users(id uuid PRIMARY KEY, organization_id uuid, role text, status text);
+  CREATE FUNCTION public.get_user_org_id() RETURNS uuid LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+    SELECT organization_id FROM public.users WHERE id = auth.uid()
+  $$;
     CREATE TABLE warehouses(id uuid PRIMARY KEY);
     CREATE TABLE products(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), organization_id uuid,
       name text, make text, description text, image_url text, sku text, barcode text, selling_price numeric(12,2),
@@ -27,7 +36,7 @@ beforeAll(async () => {
       max_stock_level integer, UNIQUE(product_id,warehouse_id));
     CREATE TABLE inventory_movements(product_id uuid, quantity integer, reference_id uuid,
       reference_type text, notes text);
-    CREATE FUNCTION track_private.record_stock_change() RETURNS trigger LANGUAGE plpgsql AS $$
+    CREATE FUNCTION track_private.record_stock_change() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
     DECLARE delta integer;
     BEGIN
       delta := NEW.quantity - CASE WHEN TG_OP='INSERT' THEN 0 ELSE OLD.quantity END;
@@ -39,6 +48,7 @@ beforeAll(async () => {
     END $$;
     CREATE TRIGGER stock_ledger AFTER INSERT OR UPDATE OF quantity ON inventory
       FOR EACH ROW EXECUTE FUNCTION track_private.record_stock_change();
+    GRANT INSERT ON inventory TO authenticated;
     CREATE TABLE sale_items(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), product_id uuid);
     CREATE TABLE vendor_transaction_items(product_id uuid, vendor_transaction_id uuid);
     CREATE TABLE vendor_transactions(id uuid PRIMARY KEY, status text);
@@ -59,6 +69,7 @@ beforeAll(async () => {
       VALUES('${org}','${oldProduct}','${warehouse}',5,2);
     INSERT INTO sale_items(product_id) VALUES('${oldProduct}');`);
   await db.exec(readFileSync('supabase/migrations/20261220140000_yard_product_conversion.sql', 'utf8'));
+  await db.exec(readFileSync('supabase/migrations/20261224084528_grant_scoped_yard_conversion_guard_read.sql', 'utf8'));
 }, 30000);
 
 afterAll(async () => { await db?.close(); });
@@ -72,6 +83,26 @@ it('rejects stale stock and leaves all records untouched', async () => {
   await expect(db.exec(convert('[]'))).rejects.toThrow('Inventory changed');
   expect((await db.query<{ quantity: number }>('SELECT quantity FROM inventory')).rows).toEqual([{ quantity: 5 }]);
   expect((await db.query('SELECT operation_id FROM product_yard_conversions')).rows).toEqual([]);
+});
+
+it('allows an authenticated merchant to initialize stock without exposing conversion details', async () => {
+  await db.exec(`INSERT INTO products(id,organization_id,name,sku,status,stock_unit,units_per_pack)
+    VALUES ('${newProduct}','${org}','New product','NEW-1','active','piece',1)`);
+  await db.exec(`SET request.jwt.claim.sub = '${owner}'; SET ROLE authenticated`);
+  try {
+    await db.exec(`INSERT INTO inventory(organization_id,product_id,warehouse_id,quantity,min_stock_level)
+      VALUES ('${org}','${newProduct}','${warehouse}',3,5)`);
+    await expect(db.query('SELECT reason FROM public.product_yard_conversions')).rejects.toThrow('permission denied');
+  } finally {
+    await db.exec('RESET ROLE; RESET request.jwt.claim.sub');
+  }
+  try {
+    expect((await db.query<{ quantity: number }>(
+      `SELECT quantity FROM inventory_movements WHERE product_id='${newProduct}'`,
+    )).rows).toEqual([{ quantity: 3 }]);
+  } finally {
+    await db.exec(`DELETE FROM inventory WHERE product_id='${newProduct}'; DELETE FROM products WHERE id='${newProduct}'`);
+  }
 });
 
 it('moves current stock atomically while retaining historical sale product and idempotency', async () => {
