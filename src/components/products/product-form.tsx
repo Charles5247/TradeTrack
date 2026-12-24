@@ -369,16 +369,15 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         const { error } = result;
         if (error && /fetch failed|failed to fetch/i.test(error.message)) return await saveOffline();
         if (error) throw error;
-        if (warehouseId && openingQuantity === 0) {
-          const { error: stockError } = await supabase.from('inventory').insert({ organization_id: orgId, product_id: id, warehouse_id: warehouseId, quantity: 0, min_stock_level: 5 });
-          if (stockError) throw stockError;
-        }
-        if (openingQuantity > 0 && warehouseId) {
+        if (warehouseId) {
           try {
-            await adjustProductStock({ organization_id: orgId, user_id: user.id, product_id: id,
-              warehouse_id: warehouseId, quantity_change: openingQuantity, reason: 'Opening stock' });
+            const { error: stockError } = await supabase.from('inventory').insert({
+              organization_id: orgId, product_id: id, warehouse_id: warehouseId,
+              quantity: openingQuantity, min_stock_level: 5,
+            });
+            if (stockError) throw stockError;
           } catch (stockError) {
-            toast.error(`Product created, but stock was not saved: ${stockError instanceof Error ? stockError.message : 'unknown error'}. Set its quantity on the product page.`);
+            toast.error(`Product created, but stock was not saved: ${productSaveErrorMessage(stockError)}. Set its quantity on the product page.`);
             onSuccess();
             return;
           }
