@@ -1,6 +1,7 @@
 import { MarketingNav } from "@/components/marketing/marketing-nav";
 import { MarketingFooter } from "@/components/marketing/marketing-footer";
 import { WhatsAppLink } from '@/components/marketing/whatsapp-link';
+import Script from "next/script";
 
 /**
  * Public marketing route group layout — no auth check, no dashboard
@@ -27,6 +28,25 @@ export default function MarketingLayout({
       <main className="flex-1">{children}</main>
       <MarketingFooter />
       <WhatsAppLink floating />
+      <Script
+        id="plerdy-code"
+        data-plerdy_code="1"
+        strategy="afterInteractive"
+        dangerouslySetInnerHTML={{
+          __html: `(function(w,d){
+  if(w.__plerdyCode)return;
+  w.__plerdyCode=1;
+  w._protocol=w.location.protocol=="https:"?"https://":"http://";
+  w._site_hash_code="1b7059cc3302fbc7fbbb6758d12050f9";
+  w._suid=85413;
+  var s=d.createElement("script");
+  s.async=true;
+  s.referrerPolicy="strict-origin-when-cross-origin";
+  s.src="https://a.plerdy.com/public/js/click/main.js?v="+Math.floor(Date.now()/300000);
+  d.head.appendChild(s);
+})(window,document);`,
+        }}
+      />
     </div>
   );
 }

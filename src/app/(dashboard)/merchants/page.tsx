@@ -1383,8 +1383,7 @@ export default function MerchantsPage() {
               ))}
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <Table>
+            <Table>
                 <TableHeader>
                   <TableRow>
                     <TableHead>{t.merchants.merchant_header}</TableHead>
@@ -1567,8 +1566,7 @@ export default function MerchantsPage() {
                     ))
                   )}
                 </TableBody>
-              </Table>
-            </div>
+            </Table>
           )}
         </CardContent>
       </Card>

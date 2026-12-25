@@ -134,16 +134,16 @@ export default function ReceiptLookupPage() {
               <div><span className="text-muted-foreground">{t.receiptLookup.payment_method}:</span> {result.receipt.paymentMethod}</div>
             </div>
 
-            <div className="overflow-x-auto rounded-lg border border-border divide-y divide-border">
-              <div className="grid min-w-[280px] grid-cols-4 gap-2 p-3 bg-muted text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            <div className="w-full min-w-0 overflow-hidden rounded-lg border border-border divide-y divide-border">
+              <div className="hidden grid-cols-[minmax(0,2fr)_minmax(3rem,.6fr)_minmax(0,1fr)] gap-2 bg-muted p-3 text-xs font-semibold uppercase tracking-wide text-muted-foreground sm:grid">
                 <span className="col-span-2 break-words">{t.receiptLookup.item}</span>
                 <span>{t.receiptLookup.qty}</span>
                 <span className="text-right">{t.receiptLookup.total}</span>
               </div>
               {result.receipt.items.map((item, i) => (
-                <div key={i} className="grid min-w-[280px] grid-cols-4 gap-2 p-3 text-sm">
-                  <span className="col-span-2 break-words">{item.name}{item.sku ? ` (${item.sku})` : ''}</span>
-                  <span>{item.quantity}</span>
+                <div key={i} className="m-2 grid min-w-0 grid-cols-2 gap-x-3 gap-y-2 rounded-lg border border-border bg-card p-3 text-sm sm:m-0 sm:grid-cols-[minmax(0,2fr)_minmax(3rem,.6fr)_minmax(0,1fr)] sm:items-center sm:rounded-none sm:border-0 sm:border-t sm:border-border">
+                  <span className="col-span-2 min-w-0 break-words sm:col-span-1">{item.name}{item.sku ? ` (${item.sku})` : ''}</span>
+                  <span className="min-w-0"><span className="mr-2 text-xs text-muted-foreground sm:hidden">{t.receiptLookup.qty}</span>{item.quantity}</span>
                   <span className="text-right">{item.total != null ? formatCurrency(item.total) : '—'}</span>
                 </div>
               ))}
@@ -186,15 +186,15 @@ export default function ReceiptLookupPage() {
               <span className="font-medium">{result.receipt.toWarehouse}</span>
             </div>
 
-            <div className="overflow-x-auto rounded-lg border border-border divide-y divide-border">
-              <div className="grid min-w-[240px] grid-cols-3 gap-2 p-3 bg-muted text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            <div className="w-full min-w-0 overflow-hidden rounded-lg border border-border divide-y divide-border">
+              <div className="hidden grid-cols-[minmax(0,2fr)_minmax(4rem,.8fr)] gap-2 bg-muted p-3 text-xs font-semibold uppercase tracking-wide text-muted-foreground sm:grid">
                 <span className="col-span-2 break-words">{t.receiptLookup.item}</span>
                 <span>{t.receiptLookup.qty}</span>
               </div>
               {result.receipt.items.map((item, i) => (
-                <div key={i} className="grid min-w-[240px] grid-cols-3 gap-2 p-3 text-sm">
-                  <span className="col-span-2 break-words">{item.name}{item.sku ? ` (${item.sku})` : ''}</span>
-                  <span>{item.quantity}</span>
+                <div key={i} className="m-2 grid min-w-0 grid-cols-2 gap-x-3 gap-y-2 rounded-lg border border-border bg-card p-3 text-sm sm:m-0 sm:grid-cols-[minmax(0,2fr)_minmax(4rem,.8fr)] sm:items-center sm:rounded-none sm:border-0 sm:border-t sm:border-border">
+                  <span className="col-span-2 min-w-0 break-words sm:col-span-1">{item.name}{item.sku ? ` (${item.sku})` : ''}</span>
+                  <span className="min-w-0"><span className="mr-2 text-xs text-muted-foreground sm:hidden">{t.receiptLookup.qty}</span>{item.quantity}</span>
                 </div>
               ))}
             </div>

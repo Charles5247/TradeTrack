@@ -6,6 +6,7 @@ import { usePathname } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { useAuthStore } from '@/store';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { ResponsiveTableScope } from '@/components/ui/responsive-table-scope';
 
 interface PosterTier {
   product_limit: number;
@@ -153,7 +154,8 @@ export function LifetimeOfferPoster() {
             : ['Sell offline and sync later', 'Track stock and staff sales', 'Receipts and daily records', 'Pay in four monthly instalments'])
             .map(item => <p key={item} className="rounded-xl border border-white/20 bg-white/10 px-3 py-3">✓ {item}</p>)}
         </div>
-        <div className="mt-6 overflow-x-auto rounded-xl border border-[#f5b838]/60">
+        <ResponsiveTableScope>
+        <div className="tt-responsive-table mt-6 w-full min-w-0 overflow-x-hidden rounded-xl border border-[#f5b838]/60 sm:overflow-x-auto">
           <table className="w-full min-w-[430px] text-left text-sm">
             <thead className="bg-[#f5b838] text-[#061b69]"><tr>
               <th className="p-3">Product types</th><th className="p-3">Pay once</th>
@@ -171,6 +173,7 @@ export function LifetimeOfferPoster() {
             })}</tbody>
           </table>
         </div>
+        </ResponsiveTableScope>
         <p className="mt-4 text-xs leading-relaxed text-white/80">
           Yearly cloud and support fee from year two: {offer.tiers.map(tier => `${tier.product_limit.toLocaleString()} products ${money(tier.care_fee_kobo)}`).join(' · ')}.
           {' '}Product and cashier limits apply. AI is not included up to 500 products; above that, monthly limits and plan entitlement apply.

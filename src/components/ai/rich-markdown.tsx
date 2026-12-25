@@ -447,9 +447,9 @@ export function RichMarkdown({ content, className, streaming = false }: RichMark
             return (
               <div
                 key={`tbl-${bIdx}`}
-                className="my-2.5 overflow-x-auto rounded-xl border border-[var(--c-border)] bg-[var(--c-surface)]"
+                className="tt-responsive-table my-2.5 w-full min-w-0 overflow-x-hidden rounded-xl border border-[var(--c-border)] bg-[var(--c-surface)] sm:overflow-x-auto"
               >
-                <table className="w-full border-collapse text-left text-xs sm:text-[13px]">
+                <table className="w-full min-w-0 border-collapse text-left text-xs sm:min-w-max sm:text-[13px]">
                   <thead>
                     <tr className="border-b border-[var(--c-border)] bg-[var(--c-surfaceAlt)]">
                       {block.headers.map((header, hIdx) => {
@@ -478,8 +478,9 @@ export function RichMarkdown({ content, className, streaming = false }: RichMark
                           return (
                             <td
                               key={`td-${bIdx}-${rIdx}-${cIdx}`}
+                              data-label={block.headers[cIdx]}
                               style={{ textAlign: align }}
-                              className="px-3 py-2 text-[var(--c-text)]"
+                              className="min-w-0 px-3 py-2 text-[var(--c-text)]"
                             >
                               {renderInline(cell, `td-${bIdx}-${rIdx}-${cIdx}`, streaming)}
                             </td>

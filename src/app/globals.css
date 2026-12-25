@@ -416,8 +416,12 @@
    Keep form text at 16px so Safari does not zoom when a field is focused. */
 @media (max-width: 639px) {
   .tt-responsive-table {
+    box-sizing: border-box;
+    width: 100%;
     max-width: 100%;
+    min-width: 0;
     overflow-x: hidden;
+    overscroll-behavior-x: none;
   }
 
   .tt-responsive-table table,
@@ -452,14 +456,30 @@
     overflow: hidden;
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
-    background: var(--card);
   }
 
   .tt-responsive-table tbody td {
+    box-sizing: border-box;
     min-height: 44px;
+    min-width: 0;
     padding: 0.625rem 0.75rem;
     overflow-wrap: anywhere;
     border-bottom: 1px solid var(--border);
+  }
+
+  .tt-responsive-table table {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    table-layout: fixed;
+  }
+
+  .tt-responsive-table tbody,
+  .tt-responsive-table tbody tr,
+  .tt-responsive-table tbody td[data-label] > * {
+    min-width: 0;
+    max-width: 100%;
   }
 
   .tt-responsive-table tbody td:last-child {
@@ -485,6 +505,9 @@
   .tt-responsive-table :is(button, a, [role='button']) {
     min-height: 44px;
     min-width: 44px;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   :root,
@@ -499,6 +522,13 @@
   .tt-page-title { font-size: 26px; line-height: 1.15; }
   .tt-section-title { font-size: 20px; line-height: 1.2; }
   .tt-stat-value { font-size: clamp(20px, 5.5vw, 28px); }
+}
+
+@media (max-width: 359px) {
+  .tt-responsive-table tbody td[data-label] {
+    grid-template-columns: minmax(5.5rem, 0.75fr) minmax(0, 1.25fr);
+    gap: 0.5rem;
+  }
 }
 
 @media (max-width: 767px) {

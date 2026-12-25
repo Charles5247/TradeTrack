@@ -701,8 +701,7 @@ export default function AdminPage() {
               ) : (merchants ?? []).length === 0 ? (
                 <EmptyState icon={Building2} title={t.admin.no_merchants} />
               ) : (
-                <div className="overflow-x-auto">
-                  <Table>
+                <Table>
                     <TableHeader>
                       <TableRow>
                         <TableHead>{t.admin.business}</TableHead>
@@ -766,8 +765,7 @@ export default function AdminPage() {
                         </TableRow>
                       ))}
                     </TableBody>
-                  </Table>
-                </div>
+                </Table>
               )}
             </CardContent>
           </Card>
