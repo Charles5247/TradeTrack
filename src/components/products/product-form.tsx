@@ -26,7 +26,7 @@ import { industryProfile, type StockUnit } from '@/lib/industries';
 import { generateId } from '@/lib/utils/id';
 import { adjustProductStock } from '@/lib/inventory/adjust-stock';
 import { receiveStockAtCost } from '@/lib/inventory/receive-stock';
-import { displayStockQuantity, displayUnitPrice, productSaveErrorMessage, productUnitChangeError, toStoredStockQuantity, toStoredUnitPrice, visibleStockUnits } from '@/lib/inventory/yard-units';
+import { displayStockQuantity, displayStockUnit, displayUnitPrice, productSaveErrorMessage, productUnitChangeError, toStoredStockQuantity, toStoredUnitPrice, visibleStockUnits } from '@/lib/inventory/yard-units';
 import { addToSyncQueue, getAllFromOfflineDB, getDB, saveToOfflineDB } from '@/lib/offline/db';
 import { isOffline } from '@/lib/utils/network';
 import { useAuthStore } from '@/store';
@@ -57,6 +57,13 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
   const [cachedMatch, setCachedMatch] = useState(false);
   const product = scannedProduct ?? initialProduct;
   const [isLoading, setIsLoading] = useState(false);
+  const [pendingOpeningStock, setPendingOpeningStock] = useState<{
+    productId: string;
+    organizationId: string;
+    warehouseId: string;
+    quantity: number;
+    error: string;
+  } | null>(null);
   const [quantity, setQuantity] = useState('0');
   const [warehouseId, setWarehouseId] = useState('');
   const [warehouses, setWarehouses] = useState<Array<{ id: string; name: string }>>([]);
@@ -175,6 +182,7 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
   };
 
   const onSubmit = async (data: ProductFormData) => {
+    if (pendingOpeningStock) return;
     if (cachedMatch) {
       toast.error('This is a cached product. Reconnect and look up the code again before saving.');
       return;
@@ -376,20 +384,6 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         const { error } = result;
         if (error && /fetch failed|failed to fetch/i.test(error.message)) return await saveOffline();
         if (error) throw error;
-        if (warehouseId) {
-          try {
-            const { error: stockError } = await supabase.from('inventory').insert({
-              organization_id: orgId, product_id: id, warehouse_id: warehouseId,
-              quantity: openingQuantity, min_stock_level: 5,
-            });
-            if (stockError) throw stockError;
-          } catch (stockError) {
-            toast.error(`Product created, but stock was not saved: ${productSaveErrorMessage(stockError)}. Set its quantity on the product page.`);
-            onSuccess();
-            return;
-          }
-        }
-
         await createAuditEntry({
           organization_id: orgId,
           user_id: user.id,
@@ -398,6 +392,24 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
           resource_id: id,
           new_values: { ...data, image_url: imageUrl },
         });
+        if (warehouseId) {
+          try {
+            const { error: stockError } = await supabase.from('inventory').insert({
+              organization_id: orgId, product_id: id, warehouse_id: warehouseId,
+              quantity: openingQuantity, min_stock_level: 5,
+            });
+            if (stockError) throw stockError;
+          } catch (stockError) {
+            setPendingOpeningStock({
+              productId: id,
+              organizationId: orgId,
+              warehouseId,
+              quantity: openingQuantity,
+              error: productSaveErrorMessage(stockError),
+            });
+            return;
+          }
+        }
 
         toast.success('Product created successfully');
       }
@@ -409,6 +421,62 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       setIsLoading(false);
     }
   };
+
+  const retryOpeningStock = async () => {
+    if (!pendingOpeningStock || isLoading) return;
+    setIsLoading(true);
+    try {
+      const { error } = await createClient().from('inventory').insert({
+        organization_id: pendingOpeningStock.organizationId,
+        product_id: pendingOpeningStock.productId,
+        warehouse_id: pendingOpeningStock.warehouseId,
+        quantity: pendingOpeningStock.quantity,
+        min_stock_level: 5,
+      });
+      if (error) {
+        // The first request may have committed even if its response was lost.
+        // A matching row for this newly-created product makes retry idempotent.
+        const { data: savedStock, error: lookupError } = await createClient()
+          .from('inventory')
+          .select('quantity')
+          .eq('product_id', pendingOpeningStock.productId)
+          .eq('warehouse_id', pendingOpeningStock.warehouseId)
+          .maybeSingle();
+        if (lookupError || savedStock?.quantity !== pendingOpeningStock.quantity) throw error;
+      }
+      toast.success('Product and opening stock saved successfully');
+      setPendingOpeningStock(null);
+      onSuccess();
+    } catch (error) {
+      setPendingOpeningStock(current => current ? {
+        ...current,
+        error: productSaveErrorMessage(error),
+      } : current);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  if (pendingOpeningStock) {
+    return (
+      <section className="space-y-4" aria-labelledby="opening-stock-save-title">
+        <div role="alert" className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm">
+          <h3 id="opening-stock-save-title" className="font-semibold">Product saved; opening stock still needs saving</h3>
+          <p>The product is in your catalogue. Its starting quantity of {displayStockQuantity(watch('stock_unit'), pendingOpeningStock.quantity)} {displayStockUnit(watch('stock_unit'))} has not been confirmed at this location.</p>
+          <p className="text-muted-foreground">{pendingOpeningStock.error}</p>
+        </div>
+        <div className="flex flex-col-reverse gap-3 sm:flex-row">
+          <Button type="button" variant="outline" className="min-h-11 flex-1" onClick={onSuccess} disabled={isLoading}>
+            Finish later
+          </Button>
+          <Button type="button" className="min-h-11 flex-1" onClick={() => void retryOpeningStock()} disabled={isLoading}>
+            {isLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+            Try saving stock again
+          </Button>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <form onSubmit={handleSubmit(onSubmit as Parameters<typeof handleSubmit>[0])} className="space-y-4">
@@ -548,15 +616,21 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
         </div>
       </div>
 
-      <div><Label htmlFor="units_per_pack">Number of {watch('stock_unit') === 'half-yard' ? 'half-yard' : watch('stock_unit') || 'piece'} units in one full pack</Label><Input id="units_per_pack" type="number" min="1" step="1" {...register('units_per_pack')} error={errors.units_per_pack?.message} /><p className="text-xs text-muted-foreground">If you do not sell packs, enter 1.</p></div>
-      <div><Label htmlFor="opening-quantity">Stock you have {product ? 'at this location now' : 'to start with'} (in {watch('stock_unit') === 'half-yard' ? 'yards' : watch('stock_unit') || 'piece'} units)</Label><Input id="opening-quantity" type="number" min="0" step={watch('stock_unit') === 'half-yard' ? '0.5' : '1'} value={quantity} onChange={event => setQuantity(event.target.value)} /><p className="text-xs text-muted-foreground">Count everything, including what is inside packs. {watch('stock_unit') === 'half-yard' ? 'Use 0.5 for half a yard.' : 'Enter a whole number.'}</p></div>
-      {warehouses.length > 1 && <div><Label htmlFor="opening-location">Stock location</Label><select id="opening-location" className="min-h-11 w-full rounded-lg border border-input bg-background px-3" value={warehouseId} onChange={event => { setWarehouseId(event.target.value); setQuantity(String(displayStockQuantity(watch('stock_unit'), stockRows.find(row => row.warehouse_id === event.target.value)?.quantity ?? 0))); }}>{warehouses.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></div>}
+      <section aria-labelledby="product-stock-title" className="space-y-3 rounded-lg border border-border p-4">
+        <div>
+          <h3 id="product-stock-title" className="font-semibold">Stock and packs</h3>
+          <p className="text-sm text-muted-foreground">Set the quantity for this location. Include items inside packs.</p>
+        </div>
+        <div><Label htmlFor="units_per_pack">Number of {watch('stock_unit') === 'half-yard' ? 'half-yard' : watch('stock_unit') || 'piece'} units in one full pack</Label><Input id="units_per_pack" type="number" min="1" step="1" {...register('units_per_pack')} error={errors.units_per_pack?.message} /><p className="text-xs text-muted-foreground">If you do not sell packs, enter 1.</p></div>
+        <div><Label htmlFor="opening-quantity">{product ? 'Current stock at this location' : 'Opening stock at this location'} ({watch('stock_unit') === 'half-yard' ? 'yards' : watch('stock_unit') || 'piece'})</Label><Input id="opening-quantity" type="number" min="0" step={watch('stock_unit') === 'half-yard' ? '0.5' : '1'} value={quantity} onChange={event => setQuantity(event.target.value)} /><p className="text-xs text-muted-foreground">{watch('stock_unit') === 'half-yard' ? 'Use 0.5 for half a yard.' : 'Enter a whole number.'}</p></div>
+        {warehouses.length > 1 && <div><Label htmlFor="opening-location">Stock location</Label><select id="opening-location" className="min-h-11 w-full rounded-lg border border-input bg-background px-3" value={warehouseId} onChange={event => { setWarehouseId(event.target.value); setQuantity(String(displayStockQuantity(watch('stock_unit'), stockRows.find(row => row.warehouse_id === event.target.value)?.quantity ?? 0))); }}>{warehouses.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></div>}
+      </section>
       <button type="button" className="text-sm font-medium text-primary underline" onClick={() => setShowMore(value => !value)}>{showMore ? 'Hide optional details' : 'More details (category, barcode, image)'}</button>
       <div className="flex gap-3 pt-2">
         <Button type="button" variant="outline" onClick={onCancel} className="flex-1"><TranslatedText text={"Cancel"} /></Button>
         <Button type="submit" className="flex-1" disabled={isLoading || cachedMatch}>
           {isLoading && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
-          <TranslatedText text={product ? 'Update Product' : 'Create Product'} />
+          <TranslatedText text={product ? 'Update Product' : warehouseId ? 'Create Product and Stock' : 'Create Product'} />
         </Button>
       </div>
     </form>
