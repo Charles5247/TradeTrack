@@ -21,7 +21,7 @@ beforeAll(async () => {
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULLIF(current_setting('test.uid',true),'')::uuid $$;
     CREATE TABLE users(id uuid PRIMARY KEY, organization_id uuid, role text, status text DEFAULT 'active');
     CREATE TABLE warehouses(id uuid PRIMARY KEY, organization_id uuid, name text);
-    CREATE TABLE products(id uuid PRIMARY KEY, organization_id uuid, name text);
+    CREATE TABLE products(id uuid PRIMARY KEY, organization_id uuid, name text, status text DEFAULT 'active');
     CREATE TABLE inventory(id uuid PRIMARY KEY, organization_id uuid, product_id uuid, warehouse_id uuid, quantity integer);
     CREATE TABLE warehouse_staff(organization_id uuid, warehouse_id uuid, user_id uuid);
     CREATE TABLE product_cost_history(id uuid,source_id uuid,organization_id uuid,product_id uuid,warehouse_id uuid,received_quantity integer,unit_cost numeric,new_average_cost numeric);
@@ -46,14 +46,15 @@ beforeAll(async () => {
     INSERT INTO users VALUES ('${owner}','${org}','business_owner'),('${admin}','${org}','admin'),('${cashier}','${org}','cashier'),('${unassigned}','${org}','admin');
     INSERT INTO warehouses VALUES ('${kano}','${org}','Kano'),('${lagos}','${org}','Lagos');
     INSERT INTO products VALUES
-      ('40000000-0000-0000-0000-000000000001','${org}','Kano item'),
-      ('40000000-0000-0000-0000-000000000002','${org}','Lagos item');
+      ('40000000-0000-0000-0000-000000000001','${org}','Kano item','active'),
+      ('40000000-0000-0000-0000-000000000002','${org}','Lagos item','active');
     INSERT INTO inventory VALUES
       ('50000000-0000-0000-0000-000000000001','${org}','40000000-0000-0000-0000-000000000001','${kano}',2),
       ('50000000-0000-0000-0000-000000000002','${org}','40000000-0000-0000-0000-000000000002','${lagos}',0);
     INSERT INTO warehouse_staff VALUES ('${org}','${kano}','${admin}'),('${org}','${lagos}','${cashier}');
   `);
   await db.exec(readFileSync('supabase/migrations/20261111100000_staff_warehouse_product_scope.sql', 'utf8'));
+  await db.exec(readFileSync('supabase/migrations/20261225122834_staff_admin_zero_stock_product_visibility.sql', 'utf8'));
 }, 30000);
 afterAll(async () => { await db?.close(); });
 
@@ -84,10 +85,22 @@ it('allows an admin to create a zero-stock product for their assigned warehouse'
   await db.exec(`SELECT set_config('test.uid','${admin}',false); SET ROLE authenticated;`);
   try {
     const id = '40000000-0000-0000-0000-000000000003';
-    await db.exec(`INSERT INTO products VALUES ('${id}','${org}','New item')`);
+    await db.exec(`INSERT INTO products VALUES ('${id}','${org}','New item','active')`);
+    expect((await db.query(`SELECT id FROM products WHERE id='${id}'`)).rows).toHaveLength(1);
+    await db.exec('RESET ROLE');
+    await db.exec(`SELECT set_config('test.uid','${cashier}',false); SET ROLE authenticated;`);
     expect((await db.query(`SELECT id FROM products WHERE id='${id}'`)).rows).toHaveLength(0);
+    await db.exec('RESET ROLE');
+    await db.exec(`SELECT set_config('test.uid','${unassigned}',false); SET ROLE authenticated;`);
+    expect((await db.query(`SELECT id FROM products WHERE id='${id}'`)).rows).toHaveLength(0);
+    await db.exec('RESET ROLE');
+    await db.exec(`SELECT set_config('test.uid','${admin}',false); SET ROLE authenticated;`);
     await db.exec(`INSERT INTO inventory VALUES (gen_random_uuid(),'${org}','${id}','${kano}',0)`);
     expect((await db.query(`SELECT id FROM products WHERE id='${id}'`)).rows).toHaveLength(1);
+
+    const inactiveId = '40000000-0000-0000-0000-000000000004';
+    await db.exec(`INSERT INTO products VALUES ('${inactiveId}','${org}','Inactive item','inactive')`);
+    expect((await db.query(`SELECT id FROM products WHERE id='${inactiveId}'`)).rows).toHaveLength(0);
   } finally { await db.exec('RESET ROLE'); }
 });
 

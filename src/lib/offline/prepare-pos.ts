@@ -45,22 +45,12 @@ export async function prepareOfflinePos(user: Account): Promise<{ warehouses: nu
     && !pendingStockKeys.has(`${row.product_id}:${row.warehouse_id}`)));
 
   const products: Array<{ id: string }> = [];
-  if (visible) {
-    const ids = [...new Set(inventory.map(row => row.product_id))];
-    for (let start = 0; start < ids.length; start += 200) {
-      const { data, error } = await client.from('products').select('*')
-        .eq('organization_id', org).in('id', ids.slice(start, start + 200));
-      if (error) throw error;
-      products.push(...(data || []));
-    }
-  } else {
-    for (let start = 0; ; start += 500) {
-      const { data, error } = await client.from('products').select('*')
-        .eq('organization_id', org).order('id').range(start, start + 499);
-      if (error) throw error;
-      products.push(...(data || []));
-      if (!data || data.length < 500) break;
-    }
+  for (let start = 0; ; start += 500) {
+    const { data, error } = await client.from('products').select('*')
+      .eq('organization_id', org).order('id').range(start, start + 499);
+    if (error) throw error;
+    products.push(...(data || []));
+    if (!data || data.length < 500) break;
   }
   const productPending = preserve('products');
   await saveToOfflineDB('products', products.filter(row => !productPending.has(row.id)));

@@ -25,14 +25,17 @@ it('downloads only assigned POS data and preserves pending local stock', async (
     warehouses: query([{ id: 'w1', organization_id: 'org' }]),
     categories: query([{ id: 'c1', organization_id: 'org' }]),
     inventory: query([{ id: 'server-i', product_id: 'p1', warehouse_id: 'w1', quantity: 2 }]),
-    products: query([{ id: 'p1', name: 'Rice' }]),
+    products: query([{ id: 'p1', name: 'Rice' }, { id: 'p2', name: 'No stock yet', status: 'active' }]),
   };
   mock.createClient.mockReturnValue({ from: (table: keyof typeof tables) => tables[table] });
   const result = await prepareOfflinePos({ id: 'staff', organization_id: 'org', role: 'cashier' });
-  expect(result).toEqual({ warehouses: 1, products: 1 });
+  expect(result).toEqual({ warehouses: 1, products: 2 });
   expect(tables.warehouses.in).toHaveBeenCalledWith('id', ['w1']);
   expect(tables.inventory.in).toHaveBeenCalledWith('warehouse_id', ['w1']);
-  expect(tables.products.in).toHaveBeenCalledWith('id', ['p1']);
+  expect(tables.products.eq).toHaveBeenCalledWith('organization_id', 'org');
   expect(mock.save).toHaveBeenCalledWith('inventory', []);
-  expect(mock.save).toHaveBeenCalledWith('products', [{ id: 'p1', name: 'Rice' }]);
+  expect(mock.save).toHaveBeenCalledWith('products', [
+    { id: 'p1', name: 'Rice' },
+    { id: 'p2', name: 'No stock yet', status: 'active' },
+  ]);
 });
