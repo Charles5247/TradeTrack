@@ -281,8 +281,15 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
       };
 
       const retireMissingPhoto = async () => {
-        if (!product || (product.image_url ?? null) === imageUrl) return;
-        const db = await getDB();
+        if (!product) return;
+        const imageId = imageUrl?.startsWith('offline-image:') ? imageUrl.slice('offline-image:'.length) : null;
+        const photoRemoved = !imageUrl && Boolean(product.image_url);
+        const db = imageId || photoRemoved || imageUrl ? await getDB() : null;
+        const replacementAvailable = imageId
+          ? Boolean(await db?.get('pending_product_images', imageId))
+          : Boolean(imageUrl);
+        if (!replacementAvailable && !photoRemoved) return;
+        if (!db) return;
         const failed = await db.getAllFromIndex('sync_queue', 'by-status', 'failed');
         for (const entry of failed) {
           if (entry.table_name !== 'product_images' || entry.payload.product_id !== id) continue;

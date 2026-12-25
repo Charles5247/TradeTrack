@@ -2,6 +2,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { getDB, type SyncQueueRecord } from '@/lib/offline/db';
 const { update, insert, adjustProductStock, match }=vi.hoisted(()=>({update:vi.fn(),insert:vi.fn(),adjustProductStock:vi.fn(),match:{id:'10000000-0000-0000-0000-000000000001',organization_id:'org',name:'Rice',sku:'RICE',barcode:'123',cost_price:100,selling_price:150,status:'active',supplier_id:'supplier',created_by:'creator'}}));
 vi.mock('./image-upload',()=>({ImageUpload:({onProductMatched}:{onProductMatched:(product:typeof match,cached:boolean)=>void})=><><button type="button" onClick={()=>onProductMatched(match,false)}>Select online match</button><button type="button" onClick={()=>onProductMatched(match,true)}>Select cached match</button></>}));
 vi.mock('@/lib/utils/client-audit',()=>({createAuditEntry:vi.fn()}));
@@ -51,4 +52,46 @@ it('saves a new product opening quantity with an inventory row',async()=>{
   expect(adjustProductStock).not.toHaveBeenCalled();
   expect(success).toHaveBeenCalled();
  }finally{await act(()=>root.unmount());host.remove();}
+});
+
+it('clears unrecoverable photo retries after saving a product with its current remote photo',async()=>{
+ Object.assign(globalThis,{IS_REACT_ACT_ENVIRONMENT:true});
+ const db=await getDB();
+ await db.clear('sync_queue');
+ await db.clear('pending_product_images');
+ const product={
+  id:'product-classic-shorts',organization_id:'org',name:'Classic shorts',sku:'SHORTS',
+  selling_price:150,cost_price:100,status:'active' as const,created_by:'actor',
+  stock_unit:'piece',units_per_pack:1,created_at:'2026-12-01T00:00:00.000Z',updated_at:'2026-12-01T00:00:00.000Z',
+  image_url:'https://example.com/classic-shorts.webp',
+ };
+ const missingPhoto:SyncQueueRecord={
+  id:'missing-photo-queue',table_name:'product_images',record_id:'lost-photo',
+  operation:'INSERT',payload:{product_id:product.id},status:'failed',retry_count:1,
+  error:'Offline product photo is missing from this device',created_at:'2026-12-01T00:00:00.000Z',
+ };
+ const recoverablePhoto:SyncQueueRecord={
+  ...missingPhoto,id:'recoverable-photo-queue',record_id:'replacement-photo',
+ };
+ await db.put('sync_queue',missingPhoto);
+ await db.put('sync_queue',recoverablePhoto);
+ await db.put('pending_product_images',{
+  id:'replacement-photo',path:'actor/replacement.webp',content_type:'image/webp',
+  blob:new Blob(['replacement'],{type:'image/webp'}),
+ });
+ const eq=vi.fn().mockResolvedValue({error:null});
+ update.mockReturnValue({eq});
+ const host=document.createElement('div');document.body.append(host);const root=createRoot(host);const success=vi.fn();
+ try{
+  await act(()=>root.render(<ProductForm product={product} categories={[]} onSuccess={success} onCancel={vi.fn()} />));
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+  await act(async()=>{host.querySelector('form')!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));});
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+  expect(await db.get('sync_queue','missing-photo-queue')).toBeUndefined();
+  expect(await db.get('sync_queue','recoverable-photo-queue')).toBeDefined();
+  expect(success).toHaveBeenCalled();
+ }finally{
+  await act(()=>root.unmount());host.remove();
+  await db.clear('sync_queue');await db.clear('pending_product_images');
+ }
 });
