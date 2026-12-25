@@ -46,6 +46,7 @@ import { getAllFromOfflineDB, saveToOfflineDB } from '@/lib/offline/db';
 import { isOffline } from '@/lib/utils/network';
 import { visibleWarehouseIds } from '@/lib/warehouses/staff-visibility';
 import { visibleYardProducts } from '@/lib/inventory/visible-yard-products';
+import { attachProductInventory } from '@/lib/products/list';
 import { getDB } from '@/lib/offline/db';
 import { prepareOfflinePos } from '@/lib/offline/prepare-pos';
 
@@ -64,9 +65,13 @@ async function fetchProducts(user: { id: string; organization_id?: string | null
       getAllFromOfflineDB<Warehouse>('warehouses'),
     ]);
     const term = search?.toLowerCase();
-    return products.filter(p => (!term || [p.name, p.sku, p.barcode].some(value => value?.toLowerCase().includes(term))) && (!categoryId || categoryId === 'all' || p.category_id === categoryId))
-      .map(p => ({ ...p, inventory: inventory.filter(row => row.product_id === p.id && (!visibleIds || visibleIds.has(row.warehouse_id)) && (warehouseId === 'all' || row.warehouse_id === warehouseId)).map(row => ({ ...row, warehouse: { name: warehouses.find(w => w.id === row.warehouse_id)?.name || '' } })) }))
-      .filter(p => warehouseId !== 'all' ? p.inventory.length > 0 : !visibleIds || p.inventory.length > 0)
+    return attachProductInventory(
+      products.filter(p => (!term || [p.name, p.sku, p.barcode].some(value => value?.toLowerCase().includes(term))) && (!categoryId || categoryId === 'all' || p.category_id === categoryId)),
+      inventory,
+      visibleIds,
+      warehouseId,
+    )
+      .map(p => ({ ...p, inventory: p.inventory.map(row => ({ ...row, warehouse: { name: warehouses.find(w => w.id === row.warehouse_id)?.name || '' } })) }))
       .sort((a, b) => sort === 'newest' ? String(b.created_at).localeCompare(String(a.created_at)) : sort === 'oldest' ? String(a.created_at).localeCompare(String(b.created_at)) : (sort === 'za' ? -1 : 1) * a.name.localeCompare(b.name));
   };
   if (isOffline()) return cached();
@@ -77,7 +82,7 @@ async function fetchProducts(user: { id: string; organization_id?: string | null
   for (let start = 0; ; start += pageSize) {
     let query = supabase
       .from('products')
-      .select(`*, category:categories(name), supplier:suppliers(name), inventory${visibleIds || warehouseId !== 'all' ? '!inner' : ''}(id,warehouse_id,quantity,min_stock_level,warehouse:warehouses(name))`)
+      .select('*, category:categories(name), supplier:suppliers(name), inventory(id,warehouse_id,quantity,min_stock_level,warehouse:warehouses(name))')
       .order(sort === 'newest' || sort === 'oldest' ? 'created_at' : 'name', { ascending: sort === 'az' || sort === 'oldest' })
       .order('id', { ascending: sort !== 'newest' })
       .range(start, start + pageSize - 1);
@@ -271,7 +276,7 @@ function ProductsPageInner() {
 
   const stockRows = (product: ProductWithStock) => product.inventory || [];
   const totalStock = (product: ProductWithStock) => stockRows(product).reduce((sum, row) => sum + Number(row.quantity), 0);
-  const lowStock = (product: ProductWithStock) => stockRows(product).some(row => Number(row.quantity) <= Number(row.min_stock_level ?? 5));
+  const lowStock = (product: ProductWithStock) => stockRows(product).some(row => Number(row.quantity) > 0 && Number(row.quantity) <= Number(row.min_stock_level ?? 5));
   const groupName = (product: ProductWithStock) => groupBy === 'category'
     ? product.category?.name || copy('Uncategorised')
     : product.supplier?.name || copy('No supplier');
@@ -524,6 +529,7 @@ function ProductsPageInner() {
                     <TableCell>
                       <div className="flex items-center gap-2">
                         <span className="font-semibold tabular-nums">{displayStockQuantity(product.stock_unit, totalStock(product as ProductWithStock))}</span>
+                        {totalStock(product as ProductWithStock) <= 0 && <Badge variant="destructive">{t.inventory.out_of_stock}</Badge>}
                         {lowStock(product as ProductWithStock) && <Badge variant="warning" className="gap-1"><AlertTriangle className="h-3 w-3" />{t.inventory.low_stock}</Badge>}
                       </div>
                     </TableCell>
