@@ -60,7 +60,7 @@ export function DuplicateProductMerge({
   return (
     <section
       aria-label="Duplicate products"
-      className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm"
+      className="w-full min-w-0 max-w-full overflow-hidden rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm"
     >
       <p className="font-medium">Possible duplicate products found</p>
       <p className="mt-1 text-muted-foreground">
@@ -72,11 +72,11 @@ export function DuplicateProductMerge({
       </p>
       <div className="mt-3 space-y-3">
         {groups.map(group => (
-          <div key={productIdentity(group[0])} className="rounded-md border border-amber-500/30 p-2">
-            <p className="font-medium">{group[0].name}</p>
+          <div key={productIdentity(group[0])} className="min-w-0 rounded-md border border-amber-500/30 p-2">
+            <p className="break-words font-medium">{group[0].name}</p>
             <ul className="my-2 space-y-1 text-xs text-muted-foreground">
               {group.map(product => (
-                <li key={product.id}>
+                <li key={product.id} className="break-words [overflow-wrap:anywhere]">
                   SKU {product.sku}
                   {` · sell ${formatCurrency(product.selling_price)} · cost ${formatCurrency(product.cost_price)}`}
                   {product.barcode ? ` · barcode ${product.barcode}` : ''}
@@ -84,7 +84,7 @@ export function DuplicateProductMerge({
                 </li>
               ))}
             </ul>
-            <div className="flex flex-wrap gap-2">
+            <div className="grid min-w-0 gap-2">
               {group.map(target => {
                 const sources = group.filter(product => product.id !== target.id);
                 return (
@@ -94,7 +94,7 @@ export function DuplicateProductMerge({
                     size="sm"
                     variant="outline"
                     disabled={busy || isOffline()}
-                    className="min-h-11"
+                    className="min-h-11 w-full min-w-0 max-w-full justify-start whitespace-normal text-left [overflow-wrap:anywhere]"
                     onClick={async () => {
                       const sourceSkus = sources.map(product => product.sku).join(', ');
                       if (!window.confirm(
@@ -143,7 +143,10 @@ export function DuplicateProductMerge({
                       }
                     }}
                   >
-                    Keep SKU {target.sku}
+                    <span className="min-w-0">
+                      <span className="block">Keep this product</span>
+                      <span className="block break-all text-xs font-normal opacity-75">SKU {target.sku}</span>
+                    </span>
                   </Button>
                 );
               })}

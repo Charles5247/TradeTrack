@@ -77,7 +77,7 @@ export function OfflineNavigation() {
         if (!cancelled) {
           const complete = completed === routes.length;
           pagesPrepared = complete;
-          setStatus(complete ? 'Offline navigation and POS catalog ready. Keep online until pending uploads finish.' : 'POS data saved, but some pages are not ready offline. Reconnect to finish downloading.');
+          setStatus(complete ? 'Offline navigation and POS catalog ready on this device.' : 'POS data saved, but some pages are not ready offline. Reconnect to finish downloading.');
           if (complete) registration.active.postMessage({ type: 'OFFLINE_PREPARED', build: version });
         }
       } catch {
