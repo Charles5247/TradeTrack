@@ -895,13 +895,13 @@ export function AnalyticsCanvas({
             </div>
 
             {activeTab === 'top' && (
-              <div role="tabpanel" aria-label="Top Sellers" className="overflow-x-auto">
+              <div role="tabpanel" aria-label="Top Sellers" className="tt-responsive-table w-full min-w-0 overflow-x-hidden sm:overflow-x-auto">
                 {data.topProducts.length === 0 ? (
                   <p className="py-6 text-center text-sm text-[var(--c-textMuted)]">
                     No itemized product sales in this period.
                   </p>
                 ) : (
-                  <table className="w-full min-w-[460px] text-left text-sm">
+                  <table className="w-full min-w-0 text-left text-sm sm:min-w-[460px]">
                     <thead>
                       <tr className="border-b border-[var(--c-border)] text-xs text-[var(--c-textMuted)]">
                         <th className="py-2 pr-3 font-medium">Product</th>
@@ -916,19 +916,19 @@ export function AnalyticsCanvas({
                           key={item.productId}
                           className="border-b border-[var(--c-border)] last:border-b-0"
                         >
-                          <td className="py-2.5 pr-3">
+                          <td data-label="Product" className="py-2.5 pr-3">
                             <div className="font-medium text-[var(--c-text)]">{item.name}</div>
                             {item.sku && (
                               <div className="text-xs text-[var(--c-textMuted)]">{item.sku}</div>
                             )}
                           </td>
-                          <td className="tt-tabular py-2.5 px-3 text-right">
+                          <td data-label="Units" className="tt-tabular py-2.5 px-3 text-right">
                             {item.unitsSold.toLocaleString()}
                           </td>
-                          <td className="tt-tabular py-2.5 px-3 text-right font-medium">
+                          <td data-label="Revenue" className="tt-tabular py-2.5 px-3 text-right font-medium">
                             {formatCurrency(item.revenue)}
                           </td>
-                          <td className="tt-tabular py-2.5 pl-3 text-right text-[var(--c-textMuted)]">
+                          <td data-label="Profit" className="tt-tabular py-2.5 pl-3 text-right text-[var(--c-textMuted)]">
                             {item.grossProfit !== null ? formatCurrency(item.grossProfit) : '—'}
                           </td>
                         </tr>
@@ -940,13 +940,13 @@ export function AnalyticsCanvas({
             )}
 
             {activeTab === 'slow' && (
-              <div role="tabpanel" aria-label="Slow or Dead Stock" className="overflow-x-auto">
+              <div role="tabpanel" aria-label="Slow or Dead Stock" className="tt-responsive-table w-full min-w-0 overflow-x-hidden sm:overflow-x-auto">
                 {data.slowProducts.length === 0 ? (
                   <p className="py-6 text-center text-sm text-[var(--c-textMuted)]">
                     No stocked products found in this view.
                   </p>
                 ) : (
-                  <table className="w-full min-w-[460px] text-left text-sm">
+                  <table className="w-full min-w-0 text-left text-sm sm:min-w-[460px]">
                     <thead>
                       <tr className="border-b border-[var(--c-border)] text-xs text-[var(--c-textMuted)]">
                         <th className="py-2 pr-3 font-medium">Product</th>
@@ -961,19 +961,19 @@ export function AnalyticsCanvas({
                           key={item.productId}
                           className="border-b border-[var(--c-border)] last:border-b-0"
                         >
-                          <td className="py-2.5 pr-3">
+                          <td data-label="Product" className="py-2.5 pr-3">
                             <div className="font-medium text-[var(--c-text)]">{item.name}</div>
                             {item.sku && (
                               <div className="text-xs text-[var(--c-textMuted)]">{item.sku}</div>
                             )}
                           </td>
-                          <td className="tt-tabular py-2.5 px-3 text-right">
+                          <td data-label="Stock" className="tt-tabular py-2.5 px-3 text-right">
                             {item.stock.toLocaleString()}
                           </td>
-                          <td className="tt-tabular py-2.5 px-3 text-right">
+                          <td data-label="Sold in period" className="tt-tabular py-2.5 px-3 text-right">
                             {item.unitsSold.toLocaleString()}
                           </td>
-                          <td className="py-2.5 pl-3 text-right text-[var(--c-textMuted)]">
+                          <td data-label="Last sold" className="py-2.5 pl-3 text-right text-[var(--c-textMuted)]">
                             {item.lastSoldAt ? formatDate(item.lastSoldAt) : 'No recorded sale'}
                           </td>
                         </tr>
@@ -985,7 +985,7 @@ export function AnalyticsCanvas({
             )}
 
             {activeTab === 'low_stock' && (
-              <div role="tabpanel" aria-label="Low Stock and Days Left" className="space-y-4 overflow-x-auto">
+              <div role="tabpanel" aria-label="Low Stock and Days Left" className="min-w-0 space-y-4">
                 {showRestockChecklist && data.lowStockItems.length > 0 && (
                   <div
                     data-testid="transfer-first-checklist"
@@ -1108,7 +1108,8 @@ export function AnalyticsCanvas({
                     No products are below their minimum stock level.
                   </p>
                 ) : (
-                  <table className="w-full min-w-[540px] text-left text-sm">
+                  <div className="tt-responsive-table w-full min-w-0 overflow-x-hidden sm:overflow-x-auto">
+                  <table className="w-full min-w-0 text-left text-sm sm:min-w-[540px]">
                     <thead>
                       <tr className="border-b border-[var(--c-border)] text-xs text-[var(--c-textMuted)]">
                         <th className="py-2 pr-3 font-medium">Product</th>
@@ -1124,19 +1125,19 @@ export function AnalyticsCanvas({
                           key={`${item.productId}:${item.warehouseId}`}
                           className="border-b border-[var(--c-border)] last:border-b-0"
                         >
-                          <td className="py-2.5 pr-3">
+                          <td data-label="Product" className="py-2.5 pr-3">
                             <div className="font-medium text-[var(--c-text)]">{item.name}</div>
                             {item.sku && (
                               <div className="text-xs text-[var(--c-textMuted)]">{item.sku}</div>
                             )}
                           </td>
-                          <td className="py-2.5 px-3 text-[var(--c-textMuted)]">
+                          <td data-label="Warehouse" className="py-2.5 px-3 text-[var(--c-textMuted)]">
                             {item.warehouseName}
                           </td>
-                          <td className="tt-tabular py-2.5 px-3 text-right font-medium">
+                          <td data-label="Stock / Min" className="tt-tabular py-2.5 px-3 text-right font-medium">
                             {item.stock} / {item.minStockLevel}
                           </td>
-                          <td className="tt-tabular py-2.5 px-3 text-right">
+                          <td data-label="Days left" className="tt-tabular py-2.5 px-3 text-right">
                             {item.estimatedDaysLeft !== null ? (
                               <span
                                 className={cn(
@@ -1152,7 +1153,7 @@ export function AnalyticsCanvas({
                               <span className="text-[var(--c-textMuted)]">—</span>
                             )}
                           </td>
-                          <td className="py-2 pl-3 text-right">
+                          <td data-label="Action" className="py-2 pl-3 text-right">
                             <Button
                               type="button"
                               variant="outline"
@@ -1177,6 +1178,7 @@ export function AnalyticsCanvas({
                       ))}
                     </tbody>
                   </table>
+                  </div>
                 )}
               </div>
             )}
