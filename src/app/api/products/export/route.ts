@@ -14,7 +14,7 @@ export async function GET() {
       for (let start = 0; ; start += 500) {
         let query = db.from('products')
           .select(`name,sku,barcode,stock_unit,selling_price,cost_price,status,category:categories(name),inventory${warehouseIds ? '!inner' : ''}(quantity,warehouse_id,warehouse:warehouses(name))`)
-          .eq('organization_id', org).order('name').order('id').range(start, start + 499);
+          .eq('organization_id', org).is('merged_into', null).order('name').order('id').range(start, start + 499);
         if (warehouseIds) query = query.in('inventory.warehouse_id', warehouseIds);
         const { data, error } = await query;
         if (error) throw error;

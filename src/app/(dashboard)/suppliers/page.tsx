@@ -47,7 +47,7 @@ function Suppliers() {
       const db = createClient();
       const [suppliers, products, orders, links] = await Promise.all([
         db.from('suppliers').select('*').eq('organization_id', orgId!).order('name'),
-        db.from('products').select('id,name,sku,supplier_id,cost_price,created_at,category:categories(name)').eq('organization_id', orgId!).order('name'),
+        db.from('products').select('id,name,sku,supplier_id,cost_price,created_at,merged_into,category:categories(name)').eq('organization_id', orgId!).is('merged_into', null).order('name'),
         db.from('purchase_orders').select('id,supplier_id,status,total_value,created_at').eq('organization_id', orgId!).order('created_at', { ascending: false }),
         db.from('supplier_products').select('*').eq('organization_id', orgId!),
       ]);

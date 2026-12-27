@@ -116,7 +116,8 @@ async function fetchDashboardData() {
       .eq("status", "completed"),
     supabase
       .from("products")
-      .select("id", { count: "exact", head: true }),
+      .select("id", { count: "exact", head: true })
+      .is("merged_into", null),
     fetchAllInventoryRows(),
     supabase
       .from("vendor_transactions")

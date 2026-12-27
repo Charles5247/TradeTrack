@@ -31,6 +31,7 @@ import { createClient } from '@/lib/supabase/client';
 import { formatCurrency, formatDate, getAppCurrency } from '@/lib/utils/format';
 import type { Product } from '@/types';
 import { ProductForm } from '@/components/products/product-form';
+import { DuplicateProductMerge } from '@/components/products/duplicate-product-merge';
 import { OfflineProductImage } from '@/components/products/offline-product-image';
 import { activeCategories, DuplicateCategoryMerge } from '@/components/products/duplicate-category-merge';
 import { useI18n } from '@/i18n';
@@ -83,6 +84,7 @@ async function fetchProducts(user: { id: string; organization_id?: string | null
     let query = supabase
       .from('products')
       .select('*, category:categories(name), supplier:suppliers(name), inventory(id,warehouse_id,quantity,min_stock_level,warehouse:warehouses(name))')
+      .is('merged_into', null)
       .order(sort === 'newest' || sort === 'oldest' ? 'created_at' : 'name', { ascending: sort === 'az' || sort === 'oldest' })
       .order('id', { ascending: sort !== 'newest' })
       .range(start, start + pageSize - 1);
@@ -266,9 +268,14 @@ function ProductsPageInner() {
     queryKey: ['product-cost-history', viewProduct?.id],
     enabled: Boolean(viewProduct?.id) && !isOffline(),
     queryFn: async () => {
-      const { data, error } = await createClient().from('product_cost_history')
+      const client = createClient();
+      const { data: mergedSources, error: mergedSourcesError } = await client.from('products')
+        .select('id').eq('merged_into', viewProduct!.id);
+      if (mergedSourcesError) throw mergedSourcesError;
+      const productIds = [viewProduct!.id, ...(mergedSources || []).map(product => product.id)];
+      const { data, error } = await client.from('product_cost_history')
         .select('*')
-        .eq('product_id', viewProduct!.id).order('created_at', { ascending: false });
+        .in('product_id', productIds).order('created_at', { ascending: false });
       if (error) throw error;
       return data || [];
     },
@@ -382,6 +389,21 @@ function ProductsPageInner() {
 
       {canManageStock && <DuplicateCategoryMerge categories={categories} onMerged={async () => {
         await Promise.all([queryClient.invalidateQueries({ queryKey: ['categories'] }), queryClient.invalidateQueries({ queryKey: ['products'] })]);
+      }} />}
+      {canManageStock && <DuplicateProductMerge products={allProducts} onMerged={async () => {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['products'] }),
+          queryClient.invalidateQueries({ queryKey: ['inventory'] }),
+          queryClient.invalidateQueries({ queryKey: ['pos-products'] }),
+          queryClient.invalidateQueries({ queryKey: ['product-cost-history'] }),
+        ]);
+        if (user) {
+          try {
+            await prepareOfflinePos(user);
+          } catch {
+            toast.error('Product merge completed. Reconnect and refresh the POS catalog on this device.');
+          }
+        }
       }} />}
       {yardFailures.length > 0 && <div role="alert" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
         <p className="font-medium">Some yard products still need attention. Refresh this page before trying again.</p>

@@ -33,7 +33,7 @@ export function UsagePanel({ organizationId, plan }: { organizationId?: string; 
     queryFn: async () => {
       const db = createClient();
       const results = await Promise.all([
-        db.from('products').select('id', { count: 'exact', head: true }).eq('organization_id', organizationId!),
+        db.from('products').select('id', { count: 'exact', head: true }).eq('organization_id', organizationId!).is('merged_into', null),
         db.from('users').select('id', { count: 'exact', head: true }).eq('organization_id', organizationId!).eq('role', 'cashier'),
         db.from('warehouses').select('id', { count: 'exact', head: true }).eq('organization_id', organizationId!),
       ]);

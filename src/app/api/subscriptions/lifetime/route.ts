@@ -36,7 +36,7 @@ async function announcement(request: NextRequest) {
     db.from('lifetime_offer_tiers').select('product_limit,cashier_limit,price_kobo,care_fee_kobo,ai_monthly_cap').order('product_limit'),
     db.from('private_subscription_offers').select('organization_id').eq('organization_id', organizationId).eq('is_active', true).maybeSingle(),
     db.from('lifetime_purchases').select('id').eq('organization_id', organizationId).in('status', ['pending','active']).limit(1).maybeSingle(),
-    db.from('products').select('id', { count: 'exact', head: true }).eq('organization_id', organizationId),
+    db.from('products').select('id', { count: 'exact', head: true }).eq('organization_id', organizationId).is('merged_into', null),
     db.from('lifetime_purchases').select('id', { count: 'exact', head: true }).in('status', ['pending','active']),
     db.from('organizations').select('subscription_plan_id').eq('id', organizationId).single(),
     db.from('lifetime_private_posters').select('split_initial_kobo,split_monthly_kobo,split_product_limit,full_initial_kobo,full_instalments,full_product_limit,full_yearly_care_kobo,closes_at')
@@ -88,7 +88,7 @@ export async function GET(request: NextRequest) {
     db.from('lifetime_offer_tiers').select('product_limit,cashier_limit,price_kobo,care_fee_kobo,ai_monthly_cap').order('product_limit'),
     db.from('private_subscription_offers').select('organization_id').eq('organization_id', organizationId).eq('is_active', true).maybeSingle(),
     db.from('lifetime_purchases').select('id,tier_product_limit,state,total_kobo,instalment_count,status,care_status,care_due_at,accepted_at').eq('organization_id', organizationId).in('status', ['pending','active']).maybeSingle(),
-    db.from('products').select('id', { count: 'exact', head: true }).eq('organization_id', organizationId),
+    db.from('products').select('id', { count: 'exact', head: true }).eq('organization_id', organizationId).is('merged_into', null),
     db.from('lifetime_purchases').select('id', { count: 'exact', head: true }).in('status', ['pending','active']),
     db.from('organizations').select('subscription_plan_id').eq('id', organizationId).single(),
     db.from('lifetime_custom_deals').select('product_limit,price_kobo,care_fee_kobo,instalment_count')

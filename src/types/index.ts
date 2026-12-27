@@ -59,6 +59,7 @@ export interface Organization {
 export type ProductStatus = "active" | "inactive" | "discontinued";
 
 export interface Product {
+  merged_into?: string | null;
   units_per_pack?: number;
   stock_unit?: string;
   variant_size?: string | null;

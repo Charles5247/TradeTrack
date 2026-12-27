@@ -34,7 +34,7 @@ export async function GET(){
   return count;
  };
  const results=await Promise.all([
-  db.from('products').select('id',{count:'exact',head:true}).eq('organization_id',org),
+  db.from('products').select('id',{count:'exact',head:true}).eq('organization_id',org).is('merged_into',null),
   db.from('users').select('id',{count:'exact',head:true}).eq('organization_id',org).eq('role','cashier').eq('status','active'),
   db.from('warehouses').select('id',{count:'exact',head:true}).eq('organization_id',org),
   salesCount().then(count => ({count,error:null})).catch(() => ({count:null,error:{message:'Unable to count sales.'}})),

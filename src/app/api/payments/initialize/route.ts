@@ -62,7 +62,7 @@ export async function POST(request: NextRequest) {
     if (typeof plan.max_products === 'number' && plan.max_products >= 0) {
       const { count, error: countError } = await admin.from('products')
         .select('id', { count: 'exact', head: true })
-        .eq('organization_id', profile.organization_id);
+        .eq('organization_id', profile.organization_id).is('merged_into', null);
       if (countError || count === null)
         return NextResponse.json({ error: 'Unable to check your product count. Please retry.' }, { status: 503 });
       if (count > plan.max_products)

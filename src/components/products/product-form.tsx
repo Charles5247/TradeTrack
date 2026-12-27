@@ -240,7 +240,8 @@ export function ProductForm({ product: initialProduct, categories, onSuccess, on
               supabase
                 .from('products')
                 .select('id', { count: 'exact', head: true })
-                .eq('organization_id', orgId),
+                .eq('organization_id', orgId)
+                .is('merged_into', null),
             ]);
 
           const plan = resolveSubscriptionPlan(
