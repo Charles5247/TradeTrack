@@ -33,6 +33,12 @@ export async function POST(request: Request) {
       if (detail.includes('different brands, variants, or stock units')) {
         return NextResponse.json({ error: 'These products have different brands, variants, or stock units and cannot be merged.' }, { status: 409 });
       }
+      if (detail.includes('different selling or cost prices')) {
+        return NextResponse.json({ error: 'These products have different selling or cost prices and cannot be merged.' }, { status: 409 });
+      }
+      if (detail.includes('different stock quantities')) {
+        return NextResponse.json({ error: 'These products have different total stock quantities and cannot be merged.' }, { status: 409 });
+      }
       if (detail.includes('different barcodes')) {
         return NextResponse.json({ error: 'These products have different barcodes. Resolve the barcode before merging.' }, { status: 409 });
       }

@@ -8,11 +8,17 @@ import { getDB } from '@/lib/offline/db';
 import { formatCurrency } from '@/lib/utils/format';
 import type { Product } from '@/types';
 
+type MergeCandidate = Product & { inventory?: Array<{ quantity: number }> };
+
 function normalized(value: string | null | undefined): string {
   return (value || '').trim().replace(/\s+/gu, ' ').toLowerCase();
 }
 
-function productIdentity(product: Product): string {
+function totalStock(product: MergeCandidate): number {
+  return (product.inventory || []).reduce((total, row) => total + Number(row.quantity || 0), 0);
+}
+
+function productIdentity(product: MergeCandidate): string {
   return JSON.stringify([
     normalized(product.name),
     normalized(product.make),
@@ -22,11 +28,14 @@ function productIdentity(product: Product): string {
     product.stock_unit || 'piece',
     product.units_per_pack ?? 1,
     Boolean(product.medical_stock_managed),
+    Number(product.selling_price).toFixed(2),
+    Number(product.cost_price).toFixed(2),
+    totalStock(product),
   ]);
 }
 
-export function duplicateProductGroups(products: Product[]): Product[][] {
-  const groups = new Map<string, Product[]>();
+export function duplicateProductGroups(products: MergeCandidate[]): MergeCandidate[][] {
+  const groups = new Map<string, MergeCandidate[]>();
   for (const product of products) {
     if (product.status !== 'active' || product.merged_into || product.medical_stock_managed) continue;
     const key = productIdentity(product);
@@ -50,7 +59,7 @@ export function DuplicateProductMerge({
   products,
   onMerged,
 }: {
-  products: Product[];
+  products: MergeCandidate[];
   onMerged: () => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
@@ -64,8 +73,9 @@ export function DuplicateProductMerge({
     >
       <p className="font-medium">Possible duplicate products found</p>
       <p className="mt-1 text-muted-foreground">
-        Choose which product to keep. Its price and catalog details stay in use. Stock is combined
-        by location, while past sales and stock movements stay in the history. Products with open
+        Only products with matching details, prices, and total stock are suggested. Choose which
+        product to keep; stock is combined by location and past sales and stock movements stay in
+        the history. Products with open
         orders, medical stock, yard conversions,
         or an unreversed import need to be resolved first. Finish uploads on every shop device and
         refresh each POS catalog after merging. Use the surviving SKU in future imports. Connect to merge.
@@ -79,6 +89,7 @@ export function DuplicateProductMerge({
                 <li key={product.id} className="break-words [overflow-wrap:anywhere]">
                   SKU {product.sku}
                   {` · sell ${formatCurrency(product.selling_price)} · cost ${formatCurrency(product.cost_price)}`}
+                  {` · stock ${totalStock(product)}`}
                   {product.barcode ? ` · barcode ${product.barcode}` : ''}
                   {product.status !== 'active' ? ` · ${product.status}` : ''}
                 </li>
