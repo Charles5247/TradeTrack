@@ -4,6 +4,7 @@ import crypto from "crypto";
 import { TRIAL_PLAN_ID, signupPlanPreference } from "@/lib/subscriptions/signup-trial";
 import type { Database } from "@/lib/supabase/types";
 import { isIndustry } from '@/lib/industries';
+import { isValidPhoneNumber } from '@/lib/utils/phone';
 
 function getServiceClient() {
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -74,6 +75,10 @@ export async function POST(request: NextRequest) {
         { status: 400 },
       );
     }
+    if (!isValidPhoneNumber(phone)) {
+      return NextResponse.json({ error: 'Enter a valid phone number' }, { status: 400 });
+    }
+    const requiredPhone = phone.trim();
 
     const serviceSupabase = getServiceClient();
 
@@ -91,7 +96,7 @@ export async function POST(request: NextRequest) {
           name: business_name,
           slug: slugify(business_name),
           email,
-          phone: phone || null,
+          phone: requiredPhone,
           subscription_plan_id: TRIAL_PLAN_ID,
           subscription_status: "trial",
           settings: {
@@ -130,7 +135,7 @@ export async function POST(request: NextRequest) {
         email,
         full_name,
         role: "business_owner",
-        phone: phone || null,
+        phone: requiredPhone,
         organization_id: createdOrgId,
         status: "active",
         must_change_password: false,
@@ -154,7 +159,7 @@ export async function POST(request: NextRequest) {
           business_name,
           contact_name: full_name,
           contact_email: email,
-          contact_phone: phone || null,
+          contact_phone: requiredPhone,
           country,
           state: state || null,
           state_confirmed_at: state ? new Date().toISOString() : null,

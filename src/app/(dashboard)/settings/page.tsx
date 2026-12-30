@@ -21,6 +21,7 @@ import { BusinessSettings } from '@/components/settings/business-settings';
 import { OperationsSettings } from '@/components/settings/operations-settings';
 import { cacheUserSession } from '@/lib/offline/db';
 import { canManageBusinessSettings } from '@/lib/auth-role-access';
+import { isValidPhoneNumber } from '@/lib/utils/phone';
 
 export default function SettingsPage() {
   const copy = useCopy();
@@ -61,6 +62,10 @@ export default function SettingsPage() {
       toast.error(t.settings.full_name_required);
       return;
     }
+    if (!isValidPhoneNumber(profileData.phone)) {
+      toast.error('Enter a valid phone number');
+      return;
+    }
     setIsProfileLoading(true);
     try {
       const supabase = createClient();
@@ -68,7 +73,7 @@ export default function SettingsPage() {
         .from('users')
         .update({
           full_name: profileData.full_name.trim(),
-          phone: profileData.phone.trim() || null,
+          phone: profileData.phone.trim(),
           updated_at: new Date().toISOString(),
         })
         .eq('id', user.id)
@@ -190,10 +195,13 @@ export default function SettingsPage() {
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="phone">{t.settings.phone_number}</Label>
+                <Label htmlFor="phone">{t.settings.phone_number} *</Label>
                 <Input
                   id="phone"
                   type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  required
                   value={profileData.phone}
                   onChange={(e) => setProfileData({ ...profileData, phone: e.target.value })}
                   placeholder="+234 800 000 0000"

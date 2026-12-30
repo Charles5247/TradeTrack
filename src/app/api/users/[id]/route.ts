@@ -19,6 +19,7 @@ import { createServerClient } from "@supabase/ssr";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import type { Database } from "@/lib/supabase/types";
+import { isValidPhoneNumber } from "@/lib/utils/phone";
 
 type UserRow = Database["public"]["Tables"]["users"]["Row"];
 
@@ -131,7 +132,12 @@ export async function PATCH(
       updated_at: new Date().toISOString(),
     };
     if (full_name !== undefined) profileUpdates.full_name = full_name as string;
-    if (phone !== undefined) profileUpdates.phone = (phone as string) || null;
+    if (phone !== undefined) {
+      if (!isValidPhoneNumber(phone)) {
+        return NextResponse.json({ error: "Enter a valid phone number" }, { status: 400 });
+      }
+      profileUpdates.phone = phone.trim();
+    }
     if (role !== undefined) profileUpdates.role = role as UserRow["role"];
     if (status !== undefined)
       profileUpdates.status = status as UserRow["status"];

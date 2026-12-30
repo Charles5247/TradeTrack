@@ -15,6 +15,7 @@ import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { setAppCurrency, setAppDateFormat } from '@/lib/utils/format';
+import { isValidPhoneNumber } from '@/lib/utils/phone';
 
 const initial = { name: '', phone: '', email: '', address: '', currency: 'NGN', timezone: 'Africa/Lagos', logo_url: '', registration_number: '', date_format: 'medium' };
 export function BusinessSettings({ localizationOnly = false }: { localizationOnly?: boolean }) {
@@ -93,6 +94,7 @@ export function BusinessSettings({ localizationOnly = false }: { localizationOnl
   async function save() {
     if (!editable || !user?.organization_id) return;
     if (!value.name.trim()) { setError('Business name is required.'); return; }
+    if (!isValidPhoneNumber(value.phone)) { setError('Enter a valid business phone number.'); return; }
     if (value.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.email)) { setError('Enter a valid business email.'); return; }
     if (value.registration_number.trim() && !merchantVerification) {
       setError('This business has no merchant verification record. Contact support to request verification.');
@@ -119,7 +121,7 @@ export function BusinessSettings({ localizationOnly = false }: { localizationOnl
         );
         const { data: merchant, error: merchantError } = await client.from('merchants').update({
           business_name: value.name.trim(),
-          contact_phone: value.phone.trim() || null,
+          contact_phone: value.phone.trim(),
           contact_email: value.email.trim() || user.email,
           registration_number: registrationNumber,
           ...(shouldRequestVerification ? { verification_status: 'pending' } : {}),
@@ -154,7 +156,7 @@ export function BusinessSettings({ localizationOnly = false }: { localizationOnl
     reader.onerror = () => setError('Could not read this image. Try another file.');
     reader.readAsDataURL(file);
   }
-  const field = (key: keyof typeof initial, label: string, type = 'text') => <div className="space-y-1.5"><Label htmlFor={`org_${key}`}><TranslatedLabel>{label}</TranslatedLabel></Label><Input id={`org_${key}`} type={type} value={value[key]} disabled={!editable || saving} onChange={e => setValue({ ...value, [key]: e.target.value })} /></div>;
+  const field = (key: keyof typeof initial, label: string, type = 'text') => <div className="space-y-1.5"><Label htmlFor={`org_${key}`}><TranslatedLabel>{label}</TranslatedLabel>{key === 'phone' ? ' *' : null}</Label><Input id={`org_${key}`} type={type} inputMode={key === 'phone' ? 'tel' : undefined} autoComplete={key === 'phone' ? 'tel' : undefined} required={key === 'phone'} value={value[key]} disabled={!editable || saving} onChange={e => setValue({ ...value, [key]: e.target.value })} /></div>;
   if (loading) return <div aria-label={copy("Loading business settings")} className="space-y-5"><Skeleton className="h-72" /><Skeleton className="h-44" /></div>;
   if (error && !saved.name) return <div role="alert" className="rounded-lg border border-destructive/30 p-6"><p>{error}</p><Button className="mt-4" onClick={() => { setLoading(true); setError(''); setRetry(v => v + 1); }}><TranslatedText text={"Try again"} /></Button></div>;
   return <div className="space-y-4">

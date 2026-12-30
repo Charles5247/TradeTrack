@@ -43,6 +43,7 @@ import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import crypto from "crypto";
 import type { Database } from "@/lib/supabase/types";
+import { isValidPhoneNumber } from "@/lib/utils/phone";
 import {
   createMerchantVirtualAccount,
   ZainpayNotConfiguredError,
@@ -146,11 +147,11 @@ export async function POST(request: NextRequest) {
       subscription_plan_id,
     } = body as Record<string, string | null | undefined>;
 
-    if (!business_name || !contact_name || !contact_email) {
+    if (!business_name || !contact_name || !contact_email || !isValidPhoneNumber(contact_phone)) {
       return NextResponse.json(
         {
           error:
-            "Missing required fields: business_name, contact_name, contact_email",
+            "Business name, contact name, valid email, and valid contact phone are required",
         },
         { status: 400 },
       );
@@ -171,7 +172,7 @@ export async function POST(request: NextRequest) {
           name: business_name,
           slug: slugify(business_name),
           email: contact_email,
-          phone: contact_phone || null,
+          phone: contact_phone.trim(),
           address: address || null,
           subscription_plan_id: TRIAL_PLAN_ID,
           subscription_status: "suspended",
@@ -209,7 +210,7 @@ export async function POST(request: NextRequest) {
         email: contact_email,
         full_name: contact_name,
         role: "business_owner" as UserRow["role"],
-        phone: contact_phone || null,
+        phone: contact_phone.trim(),
         organization_id: createdOrgId,
         status: "active" as UserRow["status"],
         must_change_password: true,
@@ -232,7 +233,7 @@ export async function POST(request: NextRequest) {
           tax_id: tax_id || null,
           contact_name,
           contact_email,
-          contact_phone: contact_phone || null,
+          contact_phone: contact_phone.trim(),
           address: address || null,
           city: city || null,
           state: state || null,

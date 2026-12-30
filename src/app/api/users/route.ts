@@ -16,6 +16,7 @@ import { createServerClient } from "@supabase/ssr";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import type { Database } from "@/lib/supabase/types";
+import { isValidPhoneNumber } from "@/lib/utils/phone";
 
 type UserRow = Database["public"]["Tables"]["users"]["Row"];
 
@@ -88,8 +89,9 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: "Only an active business owner can invite a co-owner" }, { status: 403 });
       const email = String(body.email || "").trim().toLowerCase();
       const fullName = String(body.full_name || "").trim();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !fullName || fullName.length > 120)
-        return NextResponse.json({ error: "Enter the co-owner's name and valid email" }, { status: 400 });
+      const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !fullName || fullName.length > 120 || !isValidPhoneNumber(phone))
+        return NextResponse.json({ error: "Enter the co-owner's name, valid email, and valid phone number" }, { status: 400 });
       const serviceSupabase = getServiceClient();
       const { data: offer } = await serviceSupabase.from("private_subscription_offers")
         .select("organization_id").eq("organization_id", currentUser.organization_id).eq("is_active", true).maybeSingle();
@@ -101,13 +103,13 @@ export async function POST(request: NextRequest) {
       const { data: existing } = await serviceSupabase.from("users").select("id").eq("email", email).maybeSingle();
       if (existing) return NextResponse.json({ error: "This email already has an account" }, { status: 409 });
       const { data: invite, error: inviteError } = await serviceSupabase.auth.admin.inviteUserByEmail(email, {
-        data: { full_name: fullName },
+        data: { full_name: fullName, phone },
         redirectTo: new URL("/change-password", process.env.NEXT_PUBLIC_APP_URL!).href,
       });
       if (inviteError || !invite.user) return NextResponse.json({ error: inviteError?.message || "Could not send invitation" }, { status: 503 });
       const { data: profile, error: insertError } = await serviceSupabase.from("users").insert({
         id: invite.user.id, email, full_name: fullName, role: "business_owner",
-        organization_id: currentUser.organization_id, status: "active", settings: {}, must_change_password: true,
+        phone, organization_id: currentUser.organization_id, status: "active", settings: {}, must_change_password: true,
       }).select("*").single();
       if (insertError) {
         await serviceSupabase.auth.admin.deleteUser(invite.user.id);
@@ -116,7 +118,7 @@ export async function POST(request: NextRequest) {
       await serviceSupabase.from("audit_logs").insert({
         organization_id: currentUser.organization_id, user_id: currentUser.id,
         action: "INVITE_CO_OWNER", resource_type: "user", resource_id: invite.user.id,
-        new_values: { email, full_name: fullName, role: "business_owner" },
+        new_values: { email, full_name: fullName, phone, role: "business_owner" },
       });
       return NextResponse.json({ user: profile }, { status: 201 });
     }
@@ -133,11 +135,14 @@ export async function POST(request: NextRequest) {
     const { email, full_name, role, phone, password, organization_id } =
       body as Record<string, string>;
 
-    if (!email || !full_name || !role || !password) {
+    if (!email || !full_name || !role || !phone || !password) {
       return NextResponse.json(
-        { error: "Missing required fields: email, full_name, role, password" },
+        { error: "Missing required fields: email, full_name, role, phone, password" },
         { status: 400 },
       );
+    }
+    if (typeof phone !== "string" || !isValidPhoneNumber(phone)) {
+      return NextResponse.json({ error: "Enter a valid phone number" }, { status: 400 });
     }
     if (password.length < 8) {
       return NextResponse.json(
@@ -201,7 +206,7 @@ export async function POST(request: NextRequest) {
         email,
         full_name,
         role: role as UserRow["role"],
-        phone: phone || null,
+        phone: phone.trim(),
         organization_id: orgId,
         status: "active" as UserRow["status"],
         settings: {},

@@ -2,6 +2,7 @@
 import { TranslatedText, useCopy } from '@/i18n/text';
 import { INDUSTRIES } from '@/lib/industries';
 import { NIGERIAN_STATES } from '@/lib/ai/local-price-contract';
+import { isValidPhoneNumber } from '@/lib/utils/phone';
 
 
 import React, { useState } from "react";
@@ -292,6 +293,10 @@ function CreateMerchantDialog({
       toast.error(t.merchants.name_email_required);
       return;
     }
+    if (!isValidPhoneNumber(form.contact_phone)) {
+      toast.error('Enter a valid contact phone number');
+      return;
+    }
     setLoading(true);
     try {
       // Each merchant is onboarded into a brand-new organization (never the
@@ -308,7 +313,7 @@ function CreateMerchantDialog({
           tax_id: form.tax_id || null,
           contact_name: form.contact_name,
           contact_email: form.contact_email,
-          contact_phone: form.contact_phone || null,
+          contact_phone: form.contact_phone.trim(),
           address: form.address || null,
           city: form.city || null,
           state: form.state || null,
@@ -547,8 +552,12 @@ function CreateMerchantDialog({
                 />
               </div>
               <div>
-                <Label>{t.merchants.contact_phone}</Label>
+                <Label>{t.merchants.contact_phone} *</Label>
                 <Input
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  required
                   value={form.contact_phone}
                   onChange={(e) => updateForm("contact_phone", e.target.value)}
                   placeholder={t.merchants.contact_phone_placeholder}

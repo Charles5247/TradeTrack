@@ -191,12 +191,16 @@ function SignupForm() {
         </div>
 
         <div className="space-y-2">
-          <Label htmlFor="phone"><TranslatedText text={"Phone (optional)"} /></Label>
+          <Label htmlFor="phone"><TranslatedText text={"Phone number *"} /></Label>
           <Input
             id="phone"
             type="tel"
+            inputMode="tel"
+            autoComplete="tel"
+            required
             placeholder="080..."
             {...register("phone")}
+            error={errors.phone?.message}
             disabled={isLoading}
           />
         </div>

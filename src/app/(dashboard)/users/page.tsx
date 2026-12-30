@@ -57,6 +57,7 @@ import { useAuthStore } from "@/store";
 import type { User } from "@/types";
 import { useI18n } from "@/i18n";
 import { DiscountPolicySettings } from '@/components/users/discount-policy-settings';
+import { isValidPhoneNumber } from '@/lib/utils/phone';
 
 // ── API Helpers ───────────────────────────────────────────────
 
@@ -87,7 +88,7 @@ async function createUser(data: {
   return body.user;
 }
 
-async function inviteCoOwner(data: { email: string; full_name: string }): Promise<User> {
+async function inviteCoOwner(data: { email: string; full_name: string; phone: string }): Promise<User> {
   const res = await fetch('/api/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'invite_co_owner', ...data }) });
   const body = await res.json();
   if (!res.ok) throw new Error(body.error || 'Could not invite co-owner');
@@ -169,7 +170,7 @@ export default function UsersPage() {
   // Dialog states
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [isOwnerInviteOpen, setIsOwnerInviteOpen] = useState(false);
-  const [ownerInvite, setOwnerInvite] = useState({ full_name: '', email: '' });
+  const [ownerInvite, setOwnerInvite] = useState({ full_name: '', email: '', phone: '' });
   const [editUser, setEditUser] = useState<User | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<User | null>(null);
   const [resetPwdUser, setResetPwdUser] = useState<User | null>(null);
@@ -203,7 +204,7 @@ export default function UsersPage() {
   });
   const inviteOwnerMutation = useMutation({
     mutationFn: inviteCoOwner,
-    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['users'] }); setIsOwnerInviteOpen(false); setOwnerInvite({ full_name: '', email: '' }); toast.success('Co-owner invitation sent'); },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['users'] }); setIsOwnerInviteOpen(false); setOwnerInvite({ full_name: '', email: '', phone: '' }); toast.success('Co-owner invitation sent'); },
     onError: (e) => toast.error(e instanceof Error ? e.message : 'Could not invite co-owner'),
   });
 
@@ -308,7 +309,7 @@ export default function UsersPage() {
       </div>
 
       <DiscountPolicySettings />
-      <Dialog open={isOwnerInviteOpen} onOpenChange={setIsOwnerInviteOpen}><DialogContent><DialogHeader><DialogTitle>Invite a second business owner</DialogTitle><DialogDescription>The co-owner will have access to all branches and will choose their own password through an email invitation.</DialogDescription></DialogHeader><div className="space-y-3"><div><Label htmlFor="co-owner-name">Full name</Label><Input id="co-owner-name" value={ownerInvite.full_name} onChange={e => setOwnerInvite({ ...ownerInvite, full_name: e.target.value })} /></div><div><Label htmlFor="co-owner-email">Email</Label><Input id="co-owner-email" type="email" value={ownerInvite.email} onChange={e => setOwnerInvite({ ...ownerInvite, email: e.target.value })} /></div><Button disabled={inviteOwnerMutation.isPending || !ownerInvite.full_name.trim() || !ownerInvite.email.trim()} onClick={() => inviteOwnerMutation.mutate(ownerInvite)}>Send invitation</Button></div></DialogContent></Dialog>
+      <Dialog open={isOwnerInviteOpen} onOpenChange={setIsOwnerInviteOpen}><DialogContent><DialogHeader><DialogTitle>Invite a second business owner</DialogTitle><DialogDescription>The co-owner will have access to all branches and will choose their own password through an email invitation.</DialogDescription></DialogHeader><div className="space-y-3"><div><Label htmlFor="co-owner-name">Full name *</Label><Input id="co-owner-name" value={ownerInvite.full_name} onChange={e => setOwnerInvite({ ...ownerInvite, full_name: e.target.value })} /></div><div><Label htmlFor="co-owner-email">Email *</Label><Input id="co-owner-email" type="email" value={ownerInvite.email} onChange={e => setOwnerInvite({ ...ownerInvite, email: e.target.value })} /></div><div><Label htmlFor="co-owner-phone">Phone number *</Label><Input id="co-owner-phone" type="tel" inputMode="tel" autoComplete="tel" required value={ownerInvite.phone} onChange={e => setOwnerInvite({ ...ownerInvite, phone: e.target.value })} /></div><Button disabled={inviteOwnerMutation.isPending || !ownerInvite.full_name.trim() || !ownerInvite.email.trim() || !isValidPhoneNumber(ownerInvite.phone)} onClick={() => inviteOwnerMutation.mutate(ownerInvite)}>Send invitation</Button></div></DialogContent></Dialog>
 
       {/* Table */}
       <Card>
@@ -490,9 +491,12 @@ export default function UsersPage() {
               />
             </div>
             <div className="space-y-2">
-              <Label>{t.users.phone}</Label>
+              <Label>{t.users.phone} *</Label>
               <Input
                 type="tel"
+                inputMode="tel"
+                autoComplete="tel"
+                required
                 value={formData.phone}
                 onChange={(e) =>
                   setFormData({ ...formData, phone: e.target.value })
@@ -544,9 +548,9 @@ export default function UsersPage() {
                   if (
                     !formData.email ||
                     !formData.full_name ||
-                    !formData.password
+                    !formData.password || !isValidPhoneNumber(formData.phone)
                   ) {
-                    toast.error(t.users.fill_required);
+                    toast.error(!isValidPhoneNumber(formData.phone) ? 'Enter a valid phone number' : t.users.fill_required);
                     return;
                   }
                   createMutation.mutate(formData);
@@ -578,9 +582,12 @@ export default function UsersPage() {
                 />
               </div>
               <div className="space-y-2">
-                <Label>{t.users.phone}</Label>
+                <Label>{t.users.phone} *</Label>
                 <Input
                   type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  required
                   value={editData.phone ?? ""}
                   onChange={(e) =>
                     setEditData({ ...editData, phone: e.target.value })
@@ -616,7 +623,7 @@ export default function UsersPage() {
                 </Button>
                 <Button
                   className="flex-1"
-                  disabled={updateMutation.isPending}
+                  disabled={updateMutation.isPending || !isValidPhoneNumber(editData.phone)}
                   loading={updateMutation.isPending}
                   onClick={() =>
                     updateMutation.mutate({

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { isIndustry, STOCK_UNITS } from '@/lib/industries';
+import { isValidPhoneNumber } from '@/lib/utils/phone';
 
 // ── Auth ──────────────────────────────────────────────────────
 export const loginSchema = z.object({
@@ -30,7 +31,7 @@ export const signupSchema = z.object({
   email: z.string().email('Invalid email address'),
   password: z.string().min(8, 'Password must be at least 8 characters'),
   confirmPassword: z.string(),
-  phone: z.string().optional(),
+  phone: z.string().trim().refine(isValidPhoneNumber, 'Enter a valid phone number'),
   plan_id: z.string().optional(),
 }).refine((data) => data.password === data.confirmPassword, {
   message: "Passwords don't match",
@@ -42,14 +43,14 @@ export const createUserSchema = z.object({
   email: z.string().email('Invalid email address'),
   full_name: z.string().min(2, 'Name must be at least 2 characters'),
   role: z.enum(['platform_owner', 'business_owner', 'admin', 'cashier']),
-  phone: z.string().optional(),
+  phone: z.string().trim().refine(isValidPhoneNumber, 'Enter a valid phone number'),
   organization_id: z.string().uuid().optional(),
   password: z.string().min(8, 'Password must be at least 8 characters'),
 });
 
 export const updateUserSchema = z.object({
   full_name: z.string().min(2).optional(),
-  phone: z.string().optional(),
+  phone: z.string().trim().refine(isValidPhoneNumber, 'Enter a valid phone number').optional(),
   status: z.enum(['active', 'suspended', 'inactive']).optional(),
   role: z.enum(['platform_owner', 'business_owner', 'admin', 'cashier']).optional(),
 });
